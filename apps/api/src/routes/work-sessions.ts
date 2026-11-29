@@ -25,6 +25,9 @@ const KEEP_PICTURES_DAYS = Number(process.env.WORK_SHOT_RETENTION_DAYS ?? 90);
 // Work is recorded from the tool's WINDOW only (its address bar is in the picture). The whole screen and a browser tab are refused.
 const OK_SURFACE = (s?: string | null) => s === 'window';
 const WINDOW_MSG = 'Share only the window of the tool you work in. In the sharing dialog open the "Window" tab, pick that window and press Share. The whole screen and a browser tab are not accepted.';
+// A lead of the project (or an admin) may review; a person never reviews their own work
+const canReviewSession = (request: FastifyRequest, projectId: string, ownerId: string) =>
+  ownerId !== request.userId && (['SUPER_ADMIN', 'ADMIN'].includes(request.user!.role) || ['OWNER', 'LEAD'].includes(request.projectRole ?? ''));
 const bad = (reply: any, code: number, c: string, message: string) => reply.code(code).send({ success: false, error: { code: c, message } });
 
 export async function workSessionRoutes(app: FastifyInstance) {
@@ -236,6 +239,25 @@ export async function workSessionRoutes(app: FastifyInstance) {
     return { success: true, data: shape(ended) };
   });
 
+  // A lead or an admin reviews one picture: approved, or needs more (with what is missing). Never on your own work.
+  const ReviewSchema = z.object({ status: z.enum(['APPROVED', 'NEEDS_MORE']), note: z.string().trim().max(1000).optional().nullable() });
+  app.post('/:projectId/work/shots/:entryId/review', { schema: { body: ReviewSchema } }, async (request, reply) => {
+    const { projectId, entryId } = request.params as { projectId: string; entryId: string };
+    const b = request.body as { status: 'APPROVED' | 'NEEDS_MORE'; note?: string | null };
+    const e = await app.prisma.workEntry.findFirst({ where: { id: entryId, kind: 'SHOT', session: { projectId } }, include: { session: { select: { userId: true } } } });
+    if (!e) return bad(reply, 404, 'NOT_FOUND', 'Picture not found');
+    if (!canReviewSession(request, projectId, e.session.userId)) return bad(reply, 403, 'FORBIDDEN', 'Only the project lead or an admin can review a picture, and never their own');
+    if (b.status === 'NEEDS_MORE' && (b.note ?? '').length < 5) return bad(reply, 400, 'NOTE_REQUIRED', 'Write what is missing on this picture (at least 5 characters)');
+    await app.prisma.workEntry.update({ where: { id: entryId }, data: { reviewStatus: b.status, reviewNote: b.note || null, reviewedById: request.userId!, reviewedAt: new Date() } });
+    await auditLogger.logResource('UPDATE', request.userId!, 'work_entry', entryId, { projectId, reviewed: b.status, note: b.note || null, sessionId: e.sessionId }, request.ip, request.headers['user-agent']);
+    if (b.status === 'NEEDS_MORE') {
+      try {
+        await app.prisma.notification.create({ data: { userId: e.session.userId, type: 'WORK_NUDGE', resourceType: 'project', resourceId: projectId, title: 'A screenshot needs more', message: `${request.user!.fullName} says more is needed on one of your screenshots: ${b.note}` } });
+      } catch { /* the review is saved; the notice is best effort */ }
+    }
+    return reply.send({ success: true, data: { status: b.status } });
+  });
+
   // Sessions on the project: everybody's for admins and the project owner / lead, only mine for the rest
   app.get('/:projectId/work/sessions', async (request) => {
     const { projectId } = request.params as { projectId: string };
@@ -261,14 +283,18 @@ export async function workSessionRoutes(app: FastifyInstance) {
       app.prisma.workEntry.findMany({ where: { sessionId }, orderBy: { createdAt: 'asc' }, take: 1000 }),
       app.prisma.profile.findUnique({ where: { id: s.userId }, select: { fullName: true } }),
     ]);
+    const reviewerIds = [...new Set(entries.map((e) => e.reviewedById).filter(Boolean) as string[])];
+    const reviewers = new Map((await app.prisma.profile.findMany({ where: { id: { in: reviewerIds } }, select: { id: true, fullName: true } })).map((p) => [p.id, p.fullName]));
     const items = await Promise.all(entries.map(async (e) => ({
       id: e.id, kind: e.kind, text: e.text, reason: e.reason, createdAt: e.createdAt,
+      reviewStatus: e.reviewStatus, reviewNote: e.reviewNote, reviewedAt: e.reviewedAt, reviewedBy: e.reviewedById ? reviewers.get(e.reviewedById) ?? null : null,
       previewUrl: e.storageKey && (await storage.exists(e.storageKey)) ? await storage.getPreviewUrl(e.storageKey, 600) : null,
     })));
+    const canReview = canReviewSession(request, projectId, s.userId);
     if (request.userId !== s.userId) await auditLogger.logResource('DOWNLOAD', request.userId!, 'work_session', s.id, { projectId, action: 'viewed', viewedPerson: user?.fullName }, request.ip, request.headers['user-agent']);
     const shotCount = entries.filter((e) => e.kind === 'SHOT').length;
     const noteCount = entries.filter((e) => e.kind === 'NOTE').length;
-    return { success: true, data: { ...shape(s, { notes: noteCount, shots: shotCount }, user?.fullName), entries: items } };
+    return { success: true, data: { ...shape(s, { notes: noteCount, shots: shotCount }, user?.fullName), entries: items, canReview } };
   });
 
   // "Generate KT": everything of mine that is not in a KT yet becomes the next version of one document in the vault
@@ -296,7 +322,8 @@ export async function workSessionRoutes(app: FastifyInstance) {
           const chunks: Buffer[] = [];
           try { for await (const c of storage.openRead(e.storageKey)) chunks.push(c as Buffer); image = Buffer.concat(chunks); } catch { image = null; }
         }
-        entries.push({ kind: e.kind, text: e.text, reason: e.reason, createdAt: e.createdAt, image });
+        const reviewedBy = e.reviewedById ? (await app.prisma.profile.findUnique({ where: { id: e.reviewedById }, select: { fullName: true } }))?.fullName ?? null : null;
+        entries.push({ kind: e.kind, text: e.text, reason: e.reason, createdAt: e.createdAt, image, reviewStatus: e.reviewStatus, reviewNote: e.reviewNote, reviewedBy, reviewedAt: e.reviewedAt });
       }
       ktSessions.push({ toolCheck: s.toolCheck, ocrSeen: s.ocrSeen, ocrChecked: s.ocrChecked, evidence: evidenceOf(s, s.entries.filter((e) => e.kind === 'SHOT').length), startedAt: s.startedAt, endedAt: s.endedAt, endReason: s.endReason, linkLabel: s.linkLabel, linkUrl: s.linkUrl, entries });
     }

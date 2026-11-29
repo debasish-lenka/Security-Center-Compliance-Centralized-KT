@@ -1691,6 +1691,7 @@ export const projectDeleteApi = {
 
 // Work sessions: start / stop work on a project, notes, screenshots, and the versioned work KT
 export const workApi = {
+  review: (projectId: string, entryId: string, b: { status: 'APPROVED' | 'NEEDS_MORE'; note?: string | null }) => api.post(`/v1/projects/${projectId}/work/shots/${entryId}/review`, b),
   state: (projectId: string) => api.get(`/v1/projects/${projectId}/work/state`),
   start: (projectId: string, body: { linkUrl?: string | null; linkLabel?: string | null; surface?: string | null }) => api.post(`/v1/projects/${projectId}/work/start`, body),
   heartbeat: (projectId: string, sessionId: string) => api.post(`/v1/projects/${projectId}/work/${sessionId}/heartbeat`),

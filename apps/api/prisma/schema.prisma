@@ -284,6 +284,10 @@ model WorkEntry {
   id         String   @id @default(uuid())
   sessionId  String
   kind       String   // NOTE, SHOT, EVENT
+  reviewStatus String? // SHOT only: APPROVED or NEEDS_MORE, given by a lead or admin (null = not reviewed yet)
+  reviewNote   String? // what the reviewer found on this picture
+  reviewedById String?
+  reviewedAt   DateTime?
   text       String?
   storageKey String?
   size       Int?

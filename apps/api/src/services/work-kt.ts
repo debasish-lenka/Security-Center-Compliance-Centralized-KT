@@ -4,7 +4,7 @@ import { formatWhen, latin, watermarkPdf } from './watermark.js';
 // The work KT: what a person did on a project (notes, screenshots, sessions) as one PDF.
 // Every "Generate KT" adds a new version of the same document.
 
-export interface KtEntry { kind: string; text: string | null; reason: string | null; createdAt: Date; image?: Buffer | null }
+export interface KtEntry { kind: string; text: string | null; reason: string | null; createdAt: Date; image?: Buffer | null; reviewStatus?: string | null; reviewNote?: string | null; reviewedBy?: string | null; reviewedAt?: Date | null }
 export type Evidence = 'FULL' | 'PARTIAL' | 'NONE';
 
 // How well a session is backed by the screen: the tool's window was shared the whole time and pictures were taken (FULL),
@@ -107,7 +107,8 @@ export async function workKtPdf(opts: { project: string; person: string; email: 
         y -= 2;
       } else if (e.kind === 'SHOT') {
         para(`${formatWhen(e.createdAt)}  -  Screenshot${e.reason ? ` (${e.reason.toLowerCase()})` : ''}`, 9, bold, grey);
-        if (!e.image) { para('(the picture is no longer stored)', 9, font, grey, 8); continue; }
+        if (e.reviewStatus) para(`Reviewed: ${e.reviewStatus === 'APPROVED' ? 'approved' : 'needs more'} by ${e.reviewedBy ?? 'a lead'}${e.reviewedAt ? ` on ${formatWhen(e.reviewedAt)}` : ''}`, 9, bold, e.reviewStatus === 'APPROVED' ? teal : red);
+        if (!e.image) { para('(the picture is no longer stored)', 9, font, grey, 8); if (e.reviewNote) para(e.reviewNote, 10, font, ink, 8); continue; }
         try {
           const img = await pdf.embedJpg(new Uint8Array(e.image)); // a copy: a small Buffer lives in a shared pool and pdf-lib reads the whole pool
           const scale = Math.min((W - 2 * M) / img.width, 300 / img.height, 1.5);
@@ -115,6 +116,7 @@ export async function workKtPdf(opts: { project: string; person: string; email: 
           ensure(h + 14);
           page.drawImage(img, { x: M, y: y - h, width: w, height: h });
           y -= h + 12;
+          if (e.reviewNote) para(e.reviewNote, 10, font, ink, 8);
         } catch {
           para('(the picture could not be placed in this report)', 9, font, grey, 8);
         }

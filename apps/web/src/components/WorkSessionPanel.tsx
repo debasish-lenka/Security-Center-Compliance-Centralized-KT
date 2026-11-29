@@ -1,6 +1,6 @@
 import { forwardRef, useCallback, useEffect, useImperativeHandle, useRef, useState } from 'react';
 import { Link } from 'react-router-dom';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
 import { Camera, ExternalLink, FileText, Loader2, MonitorUp, Square, StopCircle } from 'lucide-react';
 import { Badge } from '@/components/ui/badge';
 import { Button } from '@/components/ui/button';
@@ -41,6 +41,9 @@ const EvidenceBadge = ({ level }: { level: string }) => { const e = EVIDENCE[lev
 // Two views of one piece of work. part="controls" is mounted once for the whole project page (so sharing keeps going when you change tab):
 // it shows nothing while idle (the project's Details card has the Start/Stop buttons) and the running card (notes, screenshots, sharing) while working.
 // part="log" is the Work Log tab: the Work KT card and the table of sessions.
+// The work tool opens in its own small window, not as a tab in the person's browser window: sharing that window shows only the tool
+const openTool = (url: string) => window.open(url, 'dbi-work-tool', 'popup,width=1100,height=800');
+
 export interface WorkPanelHandle { start: (link?: WorkLink) => void; stop: () => void }
 export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string; part: 'controls' | 'log' }>(function WorkSessionPanel({ projectId, part }, handle) {
   const qc = useQueryClient();
@@ -224,7 +227,7 @@ export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string;
 
   // ---- actions ----
   const start = async (link?: WorkLink) => {
-    if (link?.url) window.open(link.url, '_blank', 'noopener'); // inside the click, so the browser lets it open
+    if (link?.url) openTool(link.url); // inside the click, so the browser lets it open
     setBusy('start');
     try {
       const must = !!state?.requireShare;
@@ -274,7 +277,7 @@ export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string;
     } finally { setBusy(null); }
   };
 
-  const openLink = (l: WorkLink) => { if (l.url) window.open(l.url, '_blank', 'noopener'); sendEvent(l.url ? `Opened ${l.label} (${l.url})` : `Opened ${l.label}`); };
+  const openLink = (l: WorkLink) => { if (l.url) openTool(l.url); sendEvent(l.url ? `Opened ${l.label} (${l.url})` : `Opened ${l.label}`); };
 
   const addPicture = async (file: File) => {
     if (!activeId) return;
@@ -450,6 +453,29 @@ export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string;
   );
 });
 
+// A lead or admin looks at one picture and approves it, or says what is missing
+function ReviewBox({ projectId, entryId }: { projectId: string; entryId: string }) {
+  const qc = useQueryClient();
+  const [note, setNote] = useState('');
+  const m = useMutation({
+    mutationFn: (status: 'APPROVED' | 'NEEDS_MORE') => workApi.review(projectId, entryId, { status, note: note.trim() || null }),
+    onSuccess: (_d, status) => {
+      toast({ title: status === 'APPROVED' ? 'Picture approved' : 'Sent back: needs more' });
+      qc.invalidateQueries({ queryKey: ['work-session', projectId] });
+    },
+    onError: (e: any) => toast({ title: 'Could not save the review', description: errText(e, 'Try again'), variant: 'destructive' }),
+  });
+  return (
+    <div className="mt-2 space-y-2">
+      <Textarea rows={2} aria-label="Review note" value={note} onChange={(e) => setNote(e.target.value)} placeholder="What is on this picture, or what is missing (at least 5 characters for Needs more)" />
+      <div className="flex flex-wrap gap-2">
+        <Button size="sm" disabled={m.isPending} onClick={() => m.mutate('APPROVED')}>Approve</Button>
+        <Button size="sm" variant="outline" disabled={m.isPending || note.trim().length < 5} onClick={() => m.mutate('NEEDS_MORE')}>Needs more</Button>
+      </div>
+    </div>
+  );
+}
+
 function SessionDialog({ projectId, sessionId, onClose }: { projectId: string; sessionId: string | null; onClose: () => void }) {
   const q = useQuery({ queryKey: ['work-session', projectId, sessionId], enabled: !!sessionId, queryFn: async () => (await workApi.session(projectId, sessionId!)).data.data });
   const s = q.data;
@@ -472,6 +498,8 @@ function SessionDialog({ projectId, sessionId, onClose }: { projectId: string; s
                     ? <a href={e.previewUrl} target="_blank" rel="noreferrer"><img src={e.previewUrl} alt="Screenshot" className="mt-1 max-h-64 rounded border border-dbi-border" /></a>
                     : <p className="text-dbi-textSecondary">The picture was deleted after the retention period.</p>
                   : <p className={`whitespace-pre-wrap ${e.kind === 'EVENT' && /stopped|not allowed|ended/i.test(e.text ?? '') ? 'text-dbi-warning' : 'text-dbi-textPrimary'}`}>{e.text}</p>}
+                {e.kind === 'SHOT' && e.reviewStatus && <p className={`mt-2 text-xs ${e.reviewStatus === 'APPROVED' ? 'text-dbi-success' : 'text-dbi-warning'}`}>Reviewed: {e.reviewStatus === 'APPROVED' ? 'approved' : 'needs more'} by {e.reviewedBy ?? 'a lead'}{e.reviewNote ? `: ${e.reviewNote}` : ''}</p>}
+                {e.kind === 'SHOT' && s.canReview && <ReviewBox projectId={projectId} entryId={e.id} />}
               </li>
             ))}
           </ul>
