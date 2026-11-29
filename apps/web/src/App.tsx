@@ -6,6 +6,7 @@ import { PublicLayout } from '@/components/layout/Layout';
 import { Login } from '@/pages/Login';
 const ExecutiveDashboard = lazy(() => import('@/pages/ExecutiveDashboard').then((m) => ({ default: m.ExecutiveDashboard })));
 const Projects = lazy(() => import('@/pages/Projects').then((m) => ({ default: m.Projects })));
+const WorkReviews = lazy(() => import('@/pages/WorkReviews').then((m) => ({ default: m.WorkReviews })));
 const ProjectUploads = lazy(() => import('@/pages/ProjectUploads').then((m) => ({ default: m.ProjectUploads })));
 const ProjectDetail = lazy(() => import('@/pages/ProjectDetail').then((m) => ({ default: m.ProjectDetail })));
 const ProjectCreate = lazy(() => import('@/pages/ProjectCreate').then((m) => ({ default: m.ProjectCreate })));
@@ -148,6 +149,7 @@ function AppRoutes() {
           <Route path="/documents" element={<Documents />} />
           <Route path="/knowledge-books" element={<KnowledgeBooks />} />
           <Route path="/secrets" element={<Vault />} />
+          <Route path="/work-reviews" element={<WorkReviews />} />
 
           {/* GOVERNANCE */}
           <Route path="/compliance" element={<Compliance />} />

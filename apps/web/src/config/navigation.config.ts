@@ -19,6 +19,7 @@ import {
   Shield,
   AlertTriangle,
   LockKeyhole,
+  ClipboardCheck,
 } from 'lucide-react';
 
 export type UserRole =
@@ -60,6 +61,7 @@ export const navigationSections: NavSection[] = [
       { name: 'My Assignments', href: '/assignments', icon: UserCheck },
       { name: 'Needs attention', href: '/attention', icon: AlertTriangle, roles: ['SUPER_ADMIN', 'ADMIN', 'SECURITY_ADMIN', 'COMPLIANCE_OFFICER', 'MANAGER', 'USER'] },
       { name: 'Projects', href: '/projects', icon: FolderKanban },
+      { name: 'Pictures to review', href: '/work-reviews', icon: ClipboardCheck },
       { name: 'KT Reports', href: '/kt-reports', icon: ClipboardList },
       { name: 'Document Vault', href: '/documents', icon: FolderOpen },
       { name: 'Knowledge Books', href: '/knowledge-books', icon: BookOpen },

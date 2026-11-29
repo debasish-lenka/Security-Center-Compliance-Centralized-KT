@@ -8,6 +8,7 @@ import { ktReportRoutes } from './kt-reports.js';
 import { documentRoutes } from './documents.js';
 import { workSessionRoutes } from './work-sessions.js';
 import { workExtRoutes } from './work-ext.js';
+import { workReviewRoutes } from './work-reviews.js';
 import { userRoutes } from './users.js';
 import { roleRoutes } from './roles.js';
 import { complianceRoutes } from './compliance.js';
@@ -45,7 +46,8 @@ export async function registerRoutes(app: FastifyInstance) {
   await app.register(ktReportRoutes, { prefix: '/api/v1/projects' });
   await app.register(documentRoutes, { prefix: '/api/v1/projects' });
   await app.register(workSessionRoutes, { prefix: '/api/v1/projects' });
-  await app.register(workExtRoutes, { prefix: '/api/v1' }); // the browser extension (its own work token)
+  await app.register(workExtRoutes, { prefix: '/api/v1' });
+  await app.register(workReviewRoutes, { prefix: '/api/v1' }); // the browser extension (its own work token)
   await app.register(userRoutes, { prefix: '/api/v1/users' });
   await app.register(roleRoutes, { prefix: '/api/v1/roles' });
   await app.register(complianceRoutes, { prefix: '/api/v1/compliance' });

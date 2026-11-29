@@ -78,6 +78,10 @@ export async function workKtPdf(opts: { project: string; person: string; email: 
   para('Summary', 13, bold);
   para(`${opts.sessions.length} work session${opts.sessions.length === 1 ? '' : 's'}, ${lengthOf(minutes)} in total`, 10);
   para(`${notes} note${notes === 1 ? '' : 's'}, ${shots} screenshot${shots === 1 ? '' : 's'}`, 10);
+  const approved = all.filter((e) => e.kind === 'SHOT' && e.reviewStatus === 'APPROVED').length;
+  const needMore = all.filter((e) => e.kind === 'SHOT' && e.reviewStatus === 'NEEDS_MORE').length;
+  const notReviewed = shots - approved - needMore;
+  para(`Reviewed: ${approved} approved, ${needMore} need more, ${notReviewed} not reviewed yet`, 10, font, needMore > 0 ? red : ink);
   const weak = opts.sessions.filter((s) => s.evidence !== 'FULL').length;
   if (weak) para(`Screen evidence: ${opts.sessions.length - weak} of ${opts.sessions.length} sessions are fully backed by the screen; ${weak} ${weak === 1 ? 'is' : 'are'} not.`, 10, font, red);
   const notSeen = opts.sessions.filter((s) => s.toolCheck === 'NOT_SEEN').length;
