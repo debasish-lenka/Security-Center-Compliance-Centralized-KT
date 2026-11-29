@@ -7,6 +7,7 @@ import { tellSuperAdmins } from '../services/document-oversight.js';
 import { formatWhen } from '../services/watermark.js';
 import { checkPicture, refreshVerdict, termsForSession } from '../services/ocr.js';
 import { quarantineShot } from '../services/work-quarantine.js';
+import { issueExtToken } from '../services/work-ext-token.js';
 import { evidenceOf, lengthOf, minutesBetween, workKtPdf } from '../services/work-kt.js';
 
 export const getWorkSettings = (app: FastifyInstance) => app.prisma.workSettings.upsert({ where: { id: 'default' }, create: { id: 'default' }, update: {} });
@@ -29,6 +30,40 @@ const WINDOW_MSG = 'Share only the window of the tool you work in. In the sharin
 const canReviewSession = (request: FastifyRequest, projectId: string, ownerId: string) =>
   ownerId !== request.userId && (['SUPER_ADMIN', 'ADMIN'].includes(request.user!.role) || ['OWNER', 'LEAD'].includes(request.projectRole ?? ''));
 const bad = (reply: any, code: number, c: string, message: string) => reply.code(code).send({ success: false, error: { code: c, message } });
+
+// The screenshot rules, shared by the web app and the browser extension. Returns the reply.
+export async function acceptShot(app: FastifyInstance, s: { id: string; userId: string; projectId: string; linkLabel: string | null; linkUrl: string | null }, projectId: string, buf: Buffer, reason: string, reply: any) {
+  const storage = getStorageService();
+  if (buf.length > MAX_SHOT_BYTES) return bad(reply, 413, 'TOO_LARGE', 'The screenshot is too large');
+  if (!(buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)) return bad(reply, 400, 'NOT_JPEG', 'Screenshots must be JPEG pictures');
+  const taken = await app.prisma.workEntry.count({ where: { sessionId: s.id, kind: 'SHOT' } });
+  if (taken >= MAX_SHOTS_PER_SESSION) return bad(reply, 429, 'TOO_MANY', 'This session already holds the most screenshots it can');
+  const hash = createHash('sha256').update(buf).digest('hex');
+  const last = await app.prisma.workEntry.findFirst({ where: { sessionId: s.id, kind: 'SHOT' }, orderBy: { createdAt: 'desc' }, select: { hash: true } });
+  await app.prisma.workSession.update({ where: { id: s.id }, data: { lastSeenAt: new Date() } });
+  if (last?.hash === hash) return { success: true, data: { duplicate: true } };
+  // Only pictures that show the tool are kept. A picture of anything else is thrown away at once and never stored.
+  const settings = await getWorkSettings(app);
+  let toolSeen: boolean | null = null;
+  if (settings.requireScreenShare && settings.ocrEnabled) {
+    const terms = await termsForSession(app, s);
+    if (terms.length) {
+      toolSeen = await checkPicture(buf, terms);
+      if (toolSeen === false) {
+        // kept encrypted for 48 hours, not in the work log; an admin can restore it, or it is deleted by itself
+        const quarantined = await quarantineShot(app, s.id, s.userId, buf, 'tool not on picture').catch((e) => { app.log.warn({ err: e }, 'could not keep a refused picture'); return null; });
+        const recent = await app.prisma.workEntry.findFirst({ where: { sessionId: s.id, kind: 'EVENT', text: { startsWith: 'A picture was not kept' }, createdAt: { gt: new Date(Date.now() - 5 * 60_000) } }, select: { id: true } });
+        if (!recent) await app.prisma.workEntry.create({ data: { sessionId: s.id, kind: 'EVENT', text: 'A picture was not kept: the tool was not on the shared window' } });
+        return { success: true, data: { skipped: true, duplicate: false, quarantined: !!quarantined } };
+      }
+    }
+  }
+  const key = `${projectId}/work/${s.id}/${Date.now()}.jpg`;
+  await storage.upload(key, buf, 'image/jpeg');
+  const e = await app.prisma.workEntry.create({ data: { sessionId: s.id, kind: 'SHOT', storageKey: key, size: buf.length, hash, reason, ...(toolSeen !== null ? { ocrAt: new Date(), toolSeen } : {}) } });
+  if (toolSeen !== null) await refreshVerdict(app, s.id);
+  return reply.code(201).send({ success: true, data: { id: e.id, duplicate: false, count: taken + 1 } });
+}
 
 export async function workSessionRoutes(app: FastifyInstance) {
   const storage = getStorageService();
@@ -197,35 +232,16 @@ export async function workSessionRoutes(app: FastifyInstance) {
     if (s.endedAt) return bad(reply, 409, 'ENDED', 'This work session has ended');
     const { image, reason } = request.body as { image: string; reason: string };
     const buf = Buffer.from(image.replace(/^data:image\/jpeg;base64,/, ''), 'base64');
-    if (buf.length > MAX_SHOT_BYTES) return bad(reply, 413, 'TOO_LARGE', 'The screenshot is too large');
-    if (!(buf[0] === 0xff && buf[1] === 0xd8 && buf[2] === 0xff)) return bad(reply, 400, 'NOT_JPEG', 'Screenshots must be JPEG pictures');
-    const taken = await app.prisma.workEntry.count({ where: { sessionId: s.id, kind: 'SHOT' } });
-    if (taken >= MAX_SHOTS_PER_SESSION) return bad(reply, 429, 'TOO_MANY', 'This session already holds the most screenshots it can');
-    const hash = createHash('sha256').update(buf).digest('hex');
-    const last = await app.prisma.workEntry.findFirst({ where: { sessionId: s.id, kind: 'SHOT' }, orderBy: { createdAt: 'desc' }, select: { hash: true } });
-    await app.prisma.workSession.update({ where: { id: s.id }, data: { lastSeenAt: new Date() } });
-    if (last?.hash === hash) return { success: true, data: { duplicate: true } };
-    // Only pictures that show the tool are kept. A picture of anything else is thrown away at once and never stored.
-    const settings = await getWorkSettings(app);
-    let toolSeen: boolean | null = null;
-    if (settings.requireScreenShare && settings.ocrEnabled) {
-      const terms = await termsForSession(app, s);
-      if (terms.length) {
-        toolSeen = await checkPicture(buf, terms);
-        if (toolSeen === false) {
-          // kept encrypted for 48 hours, not in the work log; an admin can restore it, or it is deleted by itself
-          const quarantined = await quarantineShot(app, s.id, s.userId, buf, 'tool not on picture').catch((e) => { app.log.warn({ err: e }, 'could not keep a refused picture'); return null; });
-          const recent = await app.prisma.workEntry.findFirst({ where: { sessionId: s.id, kind: 'EVENT', text: { startsWith: 'A picture was not kept' }, createdAt: { gt: new Date(Date.now() - 5 * 60_000) } }, select: { id: true } });
-          if (!recent) await app.prisma.workEntry.create({ data: { sessionId: s.id, kind: 'EVENT', text: 'A picture was not kept: the tool was not on the shared window' } });
-          return { success: true, data: { skipped: true, duplicate: false, quarantined: !!quarantined } };
-        }
-      }
-    }
-    const key = `${projectId}/work/${s.id}/${Date.now()}.jpg`;
-    await storage.upload(key, buf, 'image/jpeg');
-    const e = await app.prisma.workEntry.create({ data: { sessionId: s.id, kind: 'SHOT', storageKey: key, size: buf.length, hash, reason, ...(toolSeen !== null ? { ocrAt: new Date(), toolSeen } : {}) } });
-    if (toolSeen !== null) await refreshVerdict(app, s.id);
-    return reply.code(201).send({ success: true, data: { id: e.id, duplicate: false, count: taken + 1 } });
+    return acceptShot(app, s, projectId, buf, reason, reply);
+  });
+
+  // A token for the browser extension: it lets the extension send pictures of this one session (see routes/work-ext.ts)
+  app.post('/:projectId/work/:sessionId/extension-token', async (request, reply) => {
+    const { projectId, sessionId } = request.params as { projectId: string; sessionId: string };
+    const s = await mine(projectId, sessionId, request.userId!);
+    if (!s) return bad(reply, 404, 'NOT_FOUND', 'Work session not found');
+    if (s.endedAt) return bad(reply, 409, 'ENDED', 'This work session has ended');
+    return reply.send({ success: true, data: issueExtToken(s.id, projectId, request.userId!) });
   });
 
   app.post('/:projectId/work/:sessionId/stop', async (request, reply) => {

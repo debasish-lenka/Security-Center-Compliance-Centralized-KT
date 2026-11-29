@@ -23,7 +23,7 @@ node tools/pack.mjs --server https://<DBI address>:8443 --base https://<where th
 This makes, in the `--out` folder:
 - `dbi-work-recorder.crx`: the extension, signed with your key (the key is created once at `C:/DBI-Keys/dbi-work-recorder.pem`, keep a backup of it; never commit it)
 - `update.xml`: tells Chrome and Brave where the newer versions are
-- `policy-chrome.reg` and `policy-brave.reg`: the policy that makes the browser install the extension by itself
+- `policy-chrome.reg`, `policy-edge.reg` and `policy-brave.reg`: the policy that makes each browser install the extension by itself (the same extension and ID work in all three, because all three are Chromium browsers)
 - `README-DEPLOY.txt`: the steps
 
 Host `dbi-work-recorder.crx` and `update.xml` on an HTTPS address that the technicians' machines can reach and trust (company certificate). Then push the policy with Group Policy, Intune, or your remote tool. Restart the browser after it applies.

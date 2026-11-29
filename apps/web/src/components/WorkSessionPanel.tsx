@@ -44,6 +44,16 @@ const EvidenceBadge = ({ level }: { level: string }) => { const e = EVIDENCE[lev
 // The work tool opens in its own small window, not as a tab in the person's browser window: sharing that window shows only the tool
 const openTool = (url: string) => window.open(url, 'dbi-work-tool', 'popup,width=1100,height=800');
 
+// Tells the browser extension (when it is installed) which session is running, with a token for that session only.
+// The extension records the tool tab of this session. Without the extension nothing changes.
+const tellExtension = async (projectId: string, sessionId: string, stop: boolean) => {
+  if (stop) { window.postMessage({ source: 'dbi-work', type: 'stop', sessionId }, window.location.origin); return; }
+  try {
+    const t = (await workApi.extensionToken(projectId, sessionId)).data.data as { token: string; expiresAt: string };
+    window.postMessage({ source: 'dbi-work', type: 'session', sessionId, projectId, token: t.token, expiresAt: t.expiresAt, apiBase: window.location.origin }, window.location.origin);
+  } catch { /* no extension, or no token: the work still records here */ }
+};
+
 export interface WorkPanelHandle { start: (link?: WorkLink) => void; stop: () => void }
 export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string; part: 'controls' | 'log' }>(function WorkSessionPanel({ projectId, part }, handle) {
   const qc = useQueryClient();
@@ -240,6 +250,7 @@ export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string;
       }
       const r = await workApi.start(projectId, { linkUrl: link?.url || null, linkLabel: link?.label ?? null, surface: got?.surface ?? null });
       sessionRef.current = r.data.data.id; // events and pictures need the id before the page has re-drawn
+      void tellExtension(projectId, r.data.data.id, false);
       qc.invalidateQueries({ queryKey: ['project', projectId] }); // the project may have just become "In progress"
       await stateQ.refetch(); // show "Running" now, not after the screen-share dialog is answered
       setBusy(null);
@@ -256,6 +267,7 @@ export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string;
     try {
       if (streamRef.current) { frame('STOP'); await new Promise((r) => setTimeout(r, 600)); endShare(false); }
       await workApi.stop(projectId, activeId);
+      void tellExtension(projectId, activeId, true);
       toast({ title: 'Work stopped', description: 'Generate the KT when you are ready.' });
       refresh();
     } catch (e: any) {

@@ -84,10 +84,10 @@ ok('project created from the form', !!proj);
 if (!proj) { console.log((await text(L.p)).replace(/\s+/g, ' ').slice(0, 900), L.p.url(), L.errs); await L.p.screenshot({ path: 'dbg.png' }); await browser.close(); process.exit(1); }
 const pid = proj?.id;
 const det = (await call('GET', `/projects/${pid}`, null, S.lead.token)).body.data;
-ok('only the two complete work links were saved', det.workLinks?.length === 2 && det.workLinks[0].label === 'Cisco dashboard' && det.workLinks[1].url === 'https://example.com/me', JSON.stringify(det.workLinks));
+ok('the work links were saved: a name with an address, and a name alone (a desktop app has no address)', det.workLinks?.length === 3 && det.workLinks[0].label === 'Cisco dashboard' && det.workLinks[1].url === 'https://example.com/me' && det.workLinks[2].label === 'half filled' && det.workLinks[2].url === '', JSON.stringify(det.workLinks));
 await L.p.goto(WEB + `/projects/${pid}/edit`, { waitUntil: 'load' }); await wait(2500);
 const editVals = await L.p.$$eval('input[aria-label^="Work link"]', (els) => els.map((e) => e.value));
-ok('Edit Project shows the saved links', editVals.join('|') === `Cisco dashboard|${WEB}/login|ManageEngine|https://example.com/me`, editVals.join('|'));
+ok('Edit Project shows the saved links', editVals.join('|') === `Cisco dashboard|${WEB}/login|ManageEngine|https://example.com/me|half filled|`, editVals.join('|'));
 
 // ---- member a works ----
 const U = await mk(S.a);

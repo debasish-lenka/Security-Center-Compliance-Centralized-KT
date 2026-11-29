@@ -4,6 +4,7 @@ import { RENEW_AFTER_SECONDS, sessionCookie } from '../utils/session.js';
 const PUBLIC_PATHS = [
   '/health',
   '/api/v1/files/', // signed-link transfers; the token is the credential
+  '/api/v1/work-ext/', // the browser extension; its work token (one session) is the credential
   '/docs',
   '/api/v1/auth/login',
   '/api/v1/auth/mfa',

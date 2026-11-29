@@ -73,6 +73,7 @@ const updateUrl = `${baseUrl.origin}${baseUrl.pathname.replace(/\/$/, '')}/updat
 const reg = (browserKey) => `Windows Registry Editor Version 5.00\r\n\r\n[HKEY_LOCAL_MACHINE\\SOFTWARE\\Policies\\${browserKey}\\ExtensionInstallForcelist]\r\n"1"="${extId};${updateUrl}"\r\n`;
 writeFileSync(join(out, 'policy-chrome.reg'), reg('Google\\Chrome'));
 writeFileSync(join(out, 'policy-brave.reg'), reg('BraveSoftware\\Brave'));
+writeFileSync(join(out, 'policy-edge.reg'), reg('Microsoft\\Edge'));
 writeFileSync(join(out, 'README-DEPLOY.txt'), [
   `DBI Work Recorder ${manifest.version}`,
   `Extension ID: ${extId}`,
@@ -83,8 +84,8 @@ writeFileSync(join(out, 'README-DEPLOY.txt'), [
   '     update.xml',
   '   The address must be reachable from the technicians\' machines, and its certificate must be trusted there (company CA).',
   '2. Push the policy to the machines (one of):',
-  '     - run policy-chrome.reg and/or policy-brave.reg as administrator on a test machine, or',
-  '     - Group Policy / Intune: the same value under ExtensionInstallForcelist (Chrome: Google\\Chrome, Brave: BraveSoftware\\Brave).',
+  '     - run policy-chrome.reg, policy-edge.reg and/or policy-brave.reg as administrator on a test machine, or',
+  '     - Group Policy / Intune: the same value under ExtensionInstallForcelist (Chrome: Google\\Chrome, Edge: Microsoft\\Edge, Brave: BraveSoftware\\Brave).',
   '3. Restart Chrome/Brave on the machine. The extension appears by itself (it cannot be turned off by the user if the policy is kept).',
   '4. Keep the key file (' + keyPath + ') safe. Without it a new ID is needed and every machine must get the new policy.',
   '',
