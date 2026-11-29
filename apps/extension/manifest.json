@@ -1,0 +1,17 @@
+{
+  "manifest_version": 3,
+  "name": "DBI Work Recorder",
+  "version": "1.0.0",
+  "description": "Records the screen of the tool tab while a DBI work session runs. Only that tab, only while you click the icon on it.",
+  "permissions": ["tabCapture", "offscreen", "storage", "tabs"],
+  "host_permissions": ["https://dbi-server.example.local:8443/*"],
+  "background": { "service_worker": "background.js" },
+  "action": { "default_title": "DBI Work Recorder: click on the tool tab to record it, click again to stop" },
+  "content_scripts": [
+    {
+      "matches": ["https://dbi-server.example.local:8443/*"],
+      "js": ["content.js"],
+      "run_at": "document_idle"
+    }
+  ]
+}
