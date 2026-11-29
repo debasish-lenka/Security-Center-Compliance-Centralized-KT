@@ -238,7 +238,7 @@ export function ProjectDetail() {
                   </div>
                 ) : (
                   <div className="flex flex-wrap items-center justify-end gap-2">
-                    {workLinks.map((l) => <Button key={l.url} variant="outline" onClick={() => workRef.current?.start(l)}>Start work in {l.label}</Button>)}
+                    {workLinks.map((l) => <Button key={l.label + l.url} variant="outline" onClick={() => workRef.current?.start(l)}>Start work in {l.label}</Button>)}
                     <Button onClick={() => workRef.current?.start()}>Start work</Button>
                   </div>
                 )}

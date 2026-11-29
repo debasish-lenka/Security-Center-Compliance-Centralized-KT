@@ -5,7 +5,8 @@ import { diffFields } from '../services/document-oversight.js';
 import { createAuditLogger } from '../services/audit-logger.js';
 import { getStorageService } from '../services/storage.js';
 
-const WorkLinks = z.array(z.object({ label: z.string().trim().min(1).max(60), url: z.string().trim().max(500).regex(/^https?:\/\/\S+$/i, 'Use a full link starting with http:// or https://') })).max(10);
+// a link has a name; its address is optional (a desktop app has none). When an address is given it must be http:// or https://
+const WorkLinks = z.array(z.object({ label: z.string().trim().min(1).max(60), url: z.string().trim().max(500).refine((v) => v === '' || /^https?:\/\/\S+$/i.test(v), 'Use a full link starting with http:// or https://, or leave the address empty for a desktop app') })).max(10);
 
 const CreateProjectSchema = z.object({
   name: z.string().min(1).max(255),

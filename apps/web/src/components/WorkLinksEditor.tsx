@@ -16,7 +16,7 @@ export function WorkLinksEditor({ value, onChange }: { value: WorkLink[]; onChan
         {value.map((l, i) => (
           <div key={i} className="flex flex-col gap-2 sm:flex-row">
             <Input aria-label={`Work link ${i + 1} name`} value={l.label} onChange={(e) => set(i, { label: e.target.value })} placeholder="Name, e.g. Cisco dashboard" className="sm:w-56" maxLength={60} />
-            <Input aria-label={`Work link ${i + 1} address`} value={l.url} onChange={(e) => set(i, { url: e.target.value })} placeholder="https://..." className="flex-1" maxLength={500} />
+            <Input aria-label={`Work link ${i + 1} address`} value={l.url} onChange={(e) => set(i, { url: e.target.value })} placeholder="https://... (leave empty for a desktop app)" className="flex-1" maxLength={500} />
             <Button type="button" variant="ghost" size="icon" aria-label={`Remove work link ${i + 1}`} onClick={() => onChange(value.filter((_, k) => k !== i))}>
               <X className="h-4 w-4" />
             </Button>
@@ -33,5 +33,5 @@ export function WorkLinksEditor({ value, onChange }: { value: WorkLink[]; onChan
   );
 }
 
-// only complete rows are sent
-export const cleanLinks = (v: WorkLink[]) => v.map((l) => ({ label: l.label.trim(), url: l.url.trim() })).filter((l) => l.label && l.url);
+// rows with a name are sent; the address may be empty (a desktop app). Work is then matched by the name on screen.
+export const cleanLinks = (v: WorkLink[]) => v.map((l) => ({ label: l.label.trim(), url: l.url.trim() })).filter((l) => l.label);

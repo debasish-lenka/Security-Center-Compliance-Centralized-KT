@@ -224,7 +224,7 @@ export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string;
 
   // ---- actions ----
   const start = async (link?: WorkLink) => {
-    if (link) window.open(link.url, '_blank', 'noopener'); // inside the click, so the browser lets it open
+    if (link?.url) window.open(link.url, '_blank', 'noopener'); // inside the click, so the browser lets it open
     setBusy('start');
     try {
       const must = !!state?.requireShare;
@@ -235,7 +235,7 @@ export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string;
         if (!got) return;
         if (got.surface !== 'window') { got.stream.getTracks().forEach((t) => t.stop()); notWholeScreen(); return; }
       }
-      const r = await workApi.start(projectId, { linkUrl: link?.url ?? null, linkLabel: link?.label ?? null, surface: got?.surface ?? null });
+      const r = await workApi.start(projectId, { linkUrl: link?.url || null, linkLabel: link?.label ?? null, surface: got?.surface ?? null });
       sessionRef.current = r.data.data.id; // events and pictures need the id before the page has re-drawn
       qc.invalidateQueries({ queryKey: ['project', projectId] }); // the project may have just become "In progress"
       await stateQ.refetch(); // show "Running" now, not after the screen-share dialog is answered
@@ -274,7 +274,7 @@ export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string;
     } finally { setBusy(null); }
   };
 
-  const openLink = (l: WorkLink) => { window.open(l.url, '_blank', 'noopener'); sendEvent(`Opened ${l.label} (${l.url})`); };
+  const openLink = (l: WorkLink) => { if (l.url) window.open(l.url, '_blank', 'noopener'); sendEvent(l.url ? `Opened ${l.label} (${l.url})` : `Opened ${l.label}`); };
 
   const addPicture = async (file: File) => {
     if (!activeId) return;
@@ -345,7 +345,7 @@ export const WorkSessionPanel = forwardRef<WorkPanelHandle, { projectId: string;
               )}
               <div className="flex flex-wrap gap-2">
                 {links.map((l) => (
-                  <Button key={l.url} variant="outline" size="sm" onClick={() => openLink(l)}><ExternalLink className="mr-1 h-4 w-4" />Open {l.label}</Button>
+                  <Button key={l.label + l.url} variant="outline" size="sm" onClick={() => openLink(l)}><ExternalLink className="mr-1 h-4 w-4" />{l.url ? 'Open' : 'Note'} {l.label}</Button>
                 ))}
                 {!sharing
                   ? <Button size="sm" variant="outline" onClick={() => void startShare(!!state?.requireShare)}><MonitorUp className="mr-1 h-4 w-4" />Share screen</Button>
