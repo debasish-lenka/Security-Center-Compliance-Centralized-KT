@@ -37,6 +37,7 @@ const TESTS = [
   ['dashboard-links', 'dashboard items open what they name; upload from a project reaches the Document Vault', true],
   ['virus-scan', 'upload virus scan: clean saved, infected refused and logged, scanner down refuses (stand-in scanner)', false],
   ['session-renewal', 'short logins: 8 h token, renewed while working, expired/tampered/signed-out refused', false],
+  ['vault-sm-api', 'Secret Manager: private vault (only the owner), sharing for a time, copy and view audit, project Secrets folders, search, emergency access for a departed owner', false],
   ['phone-layout', 'on a phone-sized screen no page scrolls sideways or sticks out', true],
 ];
 

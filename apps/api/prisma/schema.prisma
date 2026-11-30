@@ -940,6 +940,8 @@ enum NotificationType {
   SECRET_ACCESS_REQUEST
   SECRET_ACCESS_DECIDED
   SECRET_BACKUP_PROBLEM
+  SECRET_SHARED
+  SECRET_EMERGENCY
 }
 
 model AuditLog {
@@ -981,6 +983,8 @@ enum AuditAction {
   CONFIG_CHANGE
   VIEW
   SHARE
+  COPY
+  EMERGENCY_VIEW
   TRANSFER_OWNERSHIP
   SUBMIT_REVIEW
   ROLLBACK_VERSION
@@ -1261,8 +1265,11 @@ enum SecretAccessLevel {
 
 model SecretFolder {
   id          String   @id @default(uuid())
-  name        String   @unique
+  name        String
   description String?
+  scope       String   @default("SHARED") // SHARED: the team vault, open to everyone; PRIVATE: only its owner
+  ownerId     String?  // PRIVATE folders: the person whose vault it is
+  projectId   String?  // the project's own "Secrets" folder (one per project, checked in the route)
   createdById String?
   createdAt   DateTime @default(now())
   updatedAt   DateTime @updatedAt
@@ -1272,6 +1279,7 @@ model SecretFolder {
   grants  SecretGrant[]
   requests SecretAccessRequest[]
 
+  @@index([ownerId])
   @@map("secret_folders")
 }
 
@@ -1290,6 +1298,7 @@ model Secret {
 
   folder   SecretFolder    @relation(fields: [folderId], references: [id])
   versions SecretVersion[]
+  shares   SecretShare[]
 
   @@index([folderId])
   @@map("secrets")
@@ -1342,6 +1351,22 @@ model SecretAccessRequest {
   @@index([folderId, status])
   @@index([requesterId])
   @@map("secret_access_requests")
+}
+
+// A private secret shared with one person until a time. Read only; the owner can take it back at any time.
+model SecretShare {
+  id          String   @id @default(uuid())
+  secretId    String
+  userId      String
+  expiresAt   DateTime
+  grantedById String
+  createdAt   DateTime @default(now())
+
+  secret Secret @relation(fields: [secretId], references: [id], onDelete: Cascade)
+
+  @@unique([secretId, userId])
+  @@index([userId])
+  @@map("secret_shares")
 }
 
 model SecretGrant {

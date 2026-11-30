@@ -4,7 +4,7 @@ import { api } from './api';
 export type VaultLevel = 'VIEW' | 'EDIT' | 'MANAGE';
 export type SecretType = 'LOGIN' | 'API_KEY' | 'NOTE' | 'FILE';
 
-export interface VaultFolder { id: string; name: string; description: string | null; secretCount: number; myLevel: VaultLevel | null; myAccessExpiresAt: string | null }
+export interface VaultFolder { id: string; name: string; description: string | null; scope?: string; projectId?: string | null; secretCount: number; myLevel: VaultLevel | null; myAccessExpiresAt: string | null }
 export interface VaultSecret { id: string; name: string; type: SecretType; description: string | null; currentVersion: number; expiresAt: string | null; updatedAt: string; fileSize: number | null; createdAt: string; createdBy: string | null; changedBy: string | null; changedAt: string }
 export interface VaultGrant { id: string; userId: string; level: VaultLevel; expiresAt: string | null; expired: boolean; user: { fullName: string; email: string; role: string } | null }
 export interface VaultVersion { version: number; reason: string | null; createdAt: string; by: string | null }
@@ -17,11 +17,19 @@ const qs = (o: Record<string, string | undefined>) => Object.entries(o).filter((
 const d = <T,>(p: Promise<{ data: { data: T } }>) => p.then((r) => r.data.data);
 
 export const vaultApi = {
+  privateVault: () => d<{ id: string; name: string }>(api.get('/v1/vault/private')),
+  projectFolder: (projectId: string) => d<{ id: string; name: string }>(api.get(`/v1/vault/project/${projectId}`)),
+  projects: (q: string) => d<{ id: string; name: string; folderId: string | null }[]>(api.get('/v1/vault/projects', { params: { q } })),
+  sharedWithMe: () => d<{ secretId: string; name: string; type: SecretType; owner: string; expiresAt: string }[]>(api.get('/v1/vault/shared-with-me')),
+  share: (id: string, b: { userId: string; hours: number }) => api.post(`/v1/vault/secrets/${id}/share`, b),
+  unshare: (id: string, userId: string) => api.delete(`/v1/vault/secrets/${id}/share/${userId}`),
+  copied: (id: string) => api.post(`/v1/vault/secrets/${id}/copied`),
+  emergency: () => d<{ id: string; owner: string; email: string; ownerStatus: string; secretCount: number }[]>(api.get('/v1/vault/emergency')),
   status: () => d<{ enabled: boolean; canCreateFolder: boolean; stepUp: 'code' | 'password' | 'none' }>(api.get('/v1/vault/status')),
   folders: () => d<VaultFolder[]>(api.get('/v1/vault/folders')),
   createFolder: (b: { name: string; description?: string }) => api.post('/v1/vault/folders', b),
   deleteFolder: (id: string) => api.delete(`/v1/vault/folders/${id}`),
-  secrets: (folderId: string) => d<{ folder: { id: string; name: string; description: string | null }; myLevel: VaultLevel | null; secrets: VaultSecret[] }>(api.get(`/v1/vault/folders/${folderId}/secrets`)),
+  secrets: (folderId: string) => d<{ folder: { id: string; name: string; description: string | null; scope?: string; mine?: boolean; emergency?: boolean }; myLevel: VaultLevel | null; secrets: VaultSecret[] }>(api.get(`/v1/vault/folders/${folderId}/secrets`)),
   createSecret: (folderId: string, b: Record<string, unknown>) => api.post(`/v1/vault/folders/${folderId}/secrets`, b),
   updateSecret: (id: string, b: Record<string, unknown>) => api.patch(`/v1/vault/secrets/${id}`, b),
   deleteSecret: (id: string, reason: string) => api.delete(`/v1/vault/secrets/${id}?${qs({ reason })}`),

@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Clock, Copy, Eye, EyeOff, FileUp, FolderLock, History, Loader2, LockKeyhole, Pencil, Plus, ShieldAlert, Trash2, Users } from 'lucide-react';
+import { ArrowLeft, Clock, Copy, Eye, EyeOff, FileUp, FolderLock, History, Loader2, Share2, LockKeyhole, Pencil, Plus, ShieldAlert, Trash2, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
@@ -9,7 +9,7 @@ import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
 import { uploadPolicyApi, usersApi } from '@/lib/api';
-import { vaultApi, type BackupReport, type AccessRequest, type WaitingRequest, type VaultFolder, type VaultGrant, type VaultLevel, type VaultSecret, type Revealed } from '@/lib/vaultApi';
+import { vaultApi, type BackupReport, type AccessRequest, type WaitingRequest, type VaultFolder, type VaultGrant, type VaultLevel, type VaultSecret, type Revealed, type SecretType } from '@/lib/vaultApi';
 import { toast } from '@/hooks/use-toast';
 import { formatDateTimeIST } from '@/lib/utils';
 
@@ -52,7 +52,7 @@ function RevealDialog({ secret, stepUp, onClose }: { secret: VaultSecret; stepUp
   };
   const copy = (text?: string) => {
     if (!text) return;
-    navigator.clipboard?.writeText(text).then(() => { copied.current = true; toast({ title: 'Copied', description: 'The clipboard is cleared when this window closes.' }); }, () => toast({ title: 'Could not copy', variant: 'destructive' }));
+    navigator.clipboard?.writeText(text).then(() => { copied.current = true; vaultApi.copied(secret.id).catch(() => undefined); toast({ title: 'Copied', description: 'The clipboard is cleared when this window closes.' }); }, () => toast({ title: 'Could not copy', variant: 'destructive' }));
   };
 
   const Row = ({ label, text, secret: hidden }: { label: string; text?: string; secret?: boolean }) =>
@@ -501,6 +501,7 @@ function FolderView({ folderId, stepUp, onBack }: { folderId: string; stepUp: 'c
   const [edit, setEdit] = useState<VaultSecret | 'new' | null>(null);
   const [history, setHistory] = useState<VaultSecret | null>(null);
   const [access, setAccess] = useState(false);
+  const [share, setShare] = useState<VaultSecret | null>(null);
   const [asking, setAsking] = useState(false);
   const { data: reqs } = useQuery({ queryKey: ['vault-requests'], queryFn: vaultApi.requests });
   const waitingMine = reqs?.mine.find((r) => r.folderId === folderId && r.status === 'PENDING');
@@ -518,7 +519,7 @@ function FolderView({ folderId, stepUp, onBack }: { folderId: string; stepUp: 'c
 
   if (isLoading) return <p className="text-dbi-textSecondary">Loading...</p>;
   if (isError || !data) return <p className="text-dbi-textSecondary">This folder could not be opened.</p>;
-  const lvl = data.myLevel;
+  const lvl = data.myLevel ?? (data.folder.emergency ? 'VIEW' : null);
   const rank = { VIEW: 1, EDIT: 2, MANAGE: 3 };
   const can = (need: VaultLevel) => !!lvl && rank[lvl] >= rank[need];
   const isAdmin = !!status?.canCreateFolder;
@@ -562,6 +563,7 @@ function FolderView({ folderId, stepUp, onBack }: { folderId: string; stepUp: 'c
                       {s.type === 'FILE'
                         ? <Badge variant="secondary" title="Files cannot be downloaded from the Secret Manager">No download</Badge>
                         : can('VIEW') && <Button size="sm" onClick={() => setReveal(s)}><Eye className="mr-1 h-4 w-4" />Show</Button>}
+                      {data.folder.mine && s.type !== 'FILE' && <Button size="icon" variant="ghost" onClick={() => setShare(s)} aria-label="Share"><Share2 className="h-4 w-4" /></Button>}
                       {can('EDIT') && <Button size="icon" variant="ghost" onClick={() => (s.type === 'FILE' ? setFile(s) : setEdit(s))} aria-label="Change"><Pencil className="h-4 w-4" /></Button>}
                       {can('EDIT') && <Button size="icon" variant="ghost" onClick={() => setHistory(s)} aria-label="Versions"><History className="h-4 w-4" /></Button>}
                       {can('MANAGE') && <Button size="icon" variant="ghost" onClick={() => setRemoving(s)} aria-label="Remove"><Trash2 className="h-4 w-4" /></Button>}
@@ -579,12 +581,117 @@ function FolderView({ folderId, stepUp, onBack }: { folderId: string; stepUp: 'c
       {edit && <SecretDialog folderId={folderId} secret={edit === 'new' ? null : edit} onClose={() => setEdit(null)} />}
       {history && <HistoryDialog secret={history} onClose={() => setHistory(null)} />}
       {access && <AccessDialog folder={data.folder} onClose={() => setAccess(false)} />}
+      {share && <ShareDialog secret={share} onClose={() => setShare(null)} />}
       {asking && <AskDialog folder={data.folder} onClose={() => setAsking(false)} />}
     </div>
   );
 }
 
 // ---------- the page ----------
+// A share of one of your private secrets: a person, and for how long. Read only; it ends by itself.
+function ShareDialog({ secret, onClose }: { secret: VaultSecret; onClose: () => void }) {
+  const qc = useQueryClient();
+  const { data: dir } = useQuery({ queryKey: ['users-for-select'], queryFn: () => usersApi.directory({ limit: '200' }) });
+  const users: any[] = dir?.data?.items || [];
+  const [userId, setUserId] = useState('');
+  const [hours, setHours] = useState(4);
+  const OPTIONS: [number, string][] = [[1, '1 hour'], [4, '4 hours'], [24, '1 day'], [72, '3 days'], [168, '7 days']];
+  const go = useMutation({
+    mutationFn: () => vaultApi.share(secret.id, { userId, hours }),
+    onSuccess: () => { toast({ title: 'Shared', description: `They can open "${secret.name}" for ${OPTIONS.find((o) => o[0] === hours)?.[1] ?? hours + ' hours'}. They are told now.` }); qc.invalidateQueries({ queryKey: ['vault-shared-with-me'] }); onClose(); },
+    onError: (e) => toast({ title: 'Could not share', description: errMsg(e), variant: 'destructive' }),
+  });
+  return (
+    <Dialog open onOpenChange={(o) => { if (!o && !go.isPending) onClose(); }}>
+      <DialogContent className="max-w-md">
+        <DialogHeader><DialogTitle>Share "{secret.name}"</DialogTitle><DialogDescription>Read only. The person is told at once, and the share ends by itself after the time you pick. You can take it back at any time.</DialogDescription></DialogHeader>
+        <div className="space-y-3">
+          <div><Label htmlFor="sh-user">Person</Label><select id="sh-user" className={field} value={userId} onChange={(e) => setUserId(e.target.value)}><option value="">Choose a person</option>{users.map((u) => <option key={u.id} value={u.id}>{u.fullName} ({u.email})</option>)}</select></div>
+          <div><Label htmlFor="sh-hours">For how long</Label><select id="sh-hours" className={field} value={hours} onChange={(e) => setHours(Number(e.target.value))}>{OPTIONS.map((o) => <option key={o[0]} value={o[0]}>{o[1]}</option>)}</select></div>
+          <DialogFooter><Button variant="ghost" onClick={onClose} disabled={go.isPending}>Cancel</Button><Button disabled={!userId || go.isPending} onClick={() => go.mutate()}>{go.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}Share</Button></DialogFooter>
+        </div>
+      </DialogContent>
+    </Dialog>
+  );
+}
+
+// The landing: your private secrets (and what is shared with you) on the left, the Secret Manager (projects, search) on the right
+function VaultHome({ stepUp, canCreate, folders, loading, onOpen, onNew }: { stepUp: 'code' | 'password' | 'none'; canCreate: boolean; folders: VaultFolder[]; loading: boolean; onOpen: (folderId: string) => void; onNew: () => void }) {
+  const [q, setQ] = useState('');
+  const [reveal, setReveal] = useState<{ id: string; name: string; type: SecretType } | null>(null);
+  const term = q.trim();
+  const priv = useQuery({ queryKey: ['vault-private'], queryFn: vaultApi.privateVault });
+  const shared = useQuery({ queryKey: ['vault-shared-with-me'], queryFn: vaultApi.sharedWithMe, refetchInterval: 60_000 });
+  const projects = useQuery({ queryKey: ['vault-projects', term], queryFn: () => vaultApi.projects(term) });
+  const emergency = useQuery({ queryKey: ['vault-emergency'], queryFn: vaultApi.emergency, retry: false });
+  const others = folders.filter((f) => f.scope !== 'PRIVATE' && !f.projectId && (!term || f.name.toLowerCase().includes(term.toLowerCase())));
+  const openProject = async (projectId: string) => {
+    try { onOpen((await vaultApi.projectFolder(projectId)).id); } catch (e) { toast({ title: 'Could not open', description: errMsg(e), variant: 'destructive' }); }
+  };
+  return (
+    <div className="space-y-6">
+      <div className="grid gap-4 lg:grid-cols-2">
+        <Card className="flex flex-col">
+          <CardHeader><CardTitle className="flex items-center gap-2"><LockKeyhole className="h-5 w-5" />Private secrets</CardTitle></CardHeader>
+          <CardContent className="space-y-4 text-sm">
+            <p className="text-dbi-textSecondary">Only you can see these: your own logins, IDs and notes. You can share one with a person for a set time.</p>
+            <Button className="w-full" disabled={!priv.data} onClick={() => priv.data && onOpen(priv.data.id)}>Open my private secrets</Button>
+            <div>
+              <p className="mb-2 font-medium">Shared with me</p>
+              {(shared.data ?? []).length === 0 && <p className="text-dbi-textSecondary">Nothing has been shared with you.</p>}
+              <ul className="space-y-2">
+                {(shared.data ?? []).map((x) => (
+                  <li key={x.secretId}>
+                    <button className="w-full rounded-md border border-dbi-border p-2 text-left hover:border-cyan-500/50" onClick={() => setReveal({ id: x.secretId, name: x.name, type: x.type })}>
+                      <span className="font-medium">{x.name}</span>
+                      <span className="block text-xs text-dbi-textSecondary">from {x.owner} · until {formatDateTimeIST(x.expiresAt)}</span>
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            </div>
+          </CardContent>
+        </Card>
+        <Card className="flex flex-col">
+          <CardHeader><CardTitle className="flex items-center gap-2"><FolderLock className="h-5 w-5" />Secret Manager</CardTitle></CardHeader>
+          <CardContent className="space-y-4 text-sm">
+            <p className="text-dbi-textSecondary">Shared with the whole team. Type two or three letters of a project name.</p>
+            <Input aria-label="Search projects" placeholder="Search a project, e.g. fir" value={q} onChange={(e) => setQ(e.target.value)} />
+            <ul className="space-y-2">
+              {(projects.data ?? []).map((p) => (
+                <li key={p.id}><button className="w-full rounded-md border border-dbi-border p-3 text-left font-medium hover:border-cyan-500/50" onClick={() => openProject(p.id)}>{p.name}/Secrets</button></li>
+              ))}
+            </ul>
+            {term && (projects.data ?? []).length === 0 && <p className="text-dbi-textSecondary">No project matches "{term}".</p>}
+            {others.length > 0 && (
+              <div className="space-y-2">
+                <p className="font-medium">Other shared folders</p>
+                {others.map((f) => (
+                  <button key={f.id} className="flex w-full items-center justify-between rounded-md border border-dbi-border p-3 text-left hover:border-cyan-500/50" onClick={() => onOpen(f.id)}><span>{f.name}</span><span className="text-xs text-dbi-textSecondary">{f.secretCount} secret{f.secretCount === 1 ? '' : 's'}</span></button>
+                ))}
+              </div>
+            )}
+            {canCreate && <Button variant="outline" onClick={onNew}><Plus className="mr-2 h-4 w-4" />New shared folder</Button>}
+          </CardContent>
+        </Card>
+      </div>
+      {(emergency.data ?? []).length > 0 && (
+        <Card>
+          <CardHeader><CardTitle className="text-base">Emergency access: private vaults of people who have left</CardTitle></CardHeader>
+          <CardContent className="space-y-2 text-sm">
+            <p className="text-dbi-textSecondary">Opening one is written to the audit log, and the other super admins are told.</p>
+            {(emergency.data ?? []).map((e) => (
+              <button key={e.id} className="flex w-full items-center justify-between rounded-md border border-dbi-border p-3 text-left hover:border-cyan-500/50" onClick={() => onOpen(e.id)}><span>{e.owner} <span className="text-xs text-dbi-textSecondary">({e.ownerStatus.toLowerCase()})</span></span><span className="text-xs text-dbi-textSecondary">{e.secretCount} secret{e.secretCount === 1 ? '' : 's'}</span></button>
+            ))}
+          </CardContent>
+        </Card>
+      )}
+      {loading && <p className="text-dbi-textSecondary">Loading...</p>}
+      {reveal && <RevealDialog secret={{ id: reveal.id, name: reveal.name, type: reveal.type, description: null, currentVersion: 1, expiresAt: null, updatedAt: '', fileSize: null, createdAt: '', createdBy: null, changedBy: null, changedAt: '' }} stepUp={stepUp} onClose={() => setReveal(null)} />}
+    </div>
+  );
+}
+
 export function Vault() {
   const qc = useQueryClient();
   const { data: status, isLoading: loadingStatus } = useQuery({ queryKey: ['vault-status'], queryFn: vaultApi.status });
@@ -627,22 +734,8 @@ export function Vault() {
 
       {open ? (
         <FolderView folderId={open} stepUp={status?.stepUp ?? 'password'} onBack={() => setOpen(null)} />
-      ) : isLoading ? <p className="text-dbi-textSecondary">Loading...</p> : folders.length === 0 ? (
-        <Card><CardContent className="p-8 text-center text-sm text-dbi-textSecondary">{status?.canCreateFolder ? 'No folders yet. Create the first one, for example "Firewalls" or "Cloud accounts".' : 'No folders yet. An admin creates them.'}</CardContent></Card>
       ) : (
-        <div className="grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
-          {folders.map((f: VaultFolder) => (
-            <button key={f.id} onClick={() => setOpen(f.id)} className="text-left">
-              <Card className="h-full transition-colors hover:border-cyan-500/50">
-                <CardContent className="space-y-2 p-4">
-                  <div className="flex items-center gap-2"><FolderLock className="h-5 w-5 text-dbi-textSecondary" /><span className="truncate font-semibold">{f.name}</span></div>
-                  <p className="line-clamp-2 min-h-[2.5rem] text-sm text-dbi-textSecondary">{f.description || 'No description'}</p>
-                  <div className="flex items-center justify-between text-xs text-dbi-textSecondary"><span>{f.secretCount} secret{f.secretCount === 1 ? '' : 's'}</span><LevelBadge level={f.myLevel} /></div>
-                </CardContent>
-              </Card>
-            </button>
-          ))}
-        </div>
+        <VaultHome stepUp={status?.stepUp ?? 'password'} canCreate={!!status?.canCreateFolder} folders={folders} loading={isLoading} onOpen={setOpen} onNew={() => setCreating(true)} />
       )}
 
       <Dialog open={creating} onOpenChange={(o) => { if (!create.isPending) setCreating(o); }}>

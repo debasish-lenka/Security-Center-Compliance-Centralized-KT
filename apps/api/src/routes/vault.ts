@@ -104,13 +104,57 @@ export async function vaultRoutes(app: FastifyInstance) {
   const log = (r: FastifyRequest, action: any, type: string, id: string | null, details: Record<string, unknown>, ok = true, msg?: string) =>
     audit.log({ actorId: r.userId!, action, resourceType: type, resourceId: id, details, ipAddress: r.ip, userAgent: r.headers['user-agent'], outcome: ok ? 'SUCCESS' : 'FAILURE', errorMessage: msg });
 
-  // the strongest unexpired grant the person holds on a folder
+  // The level a person has on a folder. A PRIVATE folder belongs to its owner alone (not even an admin).
+  // A SHARED folder is open to everyone signed in (EDIT); a MANAGE grant (given to whoever created it) is kept on top.
   async function levelOn(userId: string, folderId: string): Promise<Level | null> {
+    const f = await app.prisma.secretFolder.findUnique({ where: { id: folderId }, select: { scope: true, ownerId: true } });
+    if (!f) return null;
+    if (f.scope === 'PRIVATE') return f.ownerId === userId ? 'MANAGE' : null;
     const g = await app.prisma.secretGrant.findFirst({
       where: { folderId, userId, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] },
       select: { level: true },
     });
-    return (g?.level as Level) ?? null;
+    const grant = (g?.level as Level) ?? null;
+    return grant && RANK[grant] > RANK.EDIT ? grant : 'EDIT';
+  }
+
+  // Managing a folder (rename, delete): its manager, or an admin for a shared folder (never for someone else's private one)
+  async function canManage(request: FastifyRequest, folderId: string) {
+    if (atLeast(await levelOn(request.userId!, folderId), 'MANAGE')) return true;
+    const f = await app.prisma.secretFolder.findUnique({ where: { id: folderId }, select: { scope: true } });
+    return !!f && f.scope === 'SHARED' && ADMINS.includes(request.user!.role);
+  }
+
+  // A private vault whose owner has left: a super admin may look at it (emergency access, always logged)
+  async function ownerHasLeft(ownerId: string | null) {
+    if (!ownerId) return false;
+    const o = await app.prisma.profile.findUnique({ where: { id: ownerId }, select: { status: true } });
+    return !!o && o.status !== 'ACTIVE';
+  }
+
+  // Can the person see this folder's list at all (names)? Someone else's private vault: no, unless it is an emergency
+  async function canSeeFolder(request: FastifyRequest, f: { scope: string; ownerId: string | null }) {
+    if (f.scope !== 'PRIVATE' || f.ownerId === request.userId) return true;
+    return request.user!.role === 'SUPER_ADMIN' && (await ownerHasLeft(f.ownerId));
+  }
+
+  // How the person may open a secret: through the folder (shared vault, or their own private vault), through a share
+  // of a private secret, or as super admin through emergency access to a departed person's private vault
+  async function openVia(request: FastifyRequest, s: { id: string; folderId: string }): Promise<'folder' | 'share' | 'emergency' | null> {
+    const userId = request.userId!;
+    if (atLeast(await levelOn(userId, s.folderId), 'VIEW')) return 'folder';
+    const folder = await app.prisma.secretFolder.findUnique({ where: { id: s.folderId }, select: { scope: true, ownerId: true } });
+    if (folder?.scope === 'PRIVATE' && request.user!.role === 'SUPER_ADMIN' && (await ownerHasLeft(folder.ownerId))) return 'emergency';
+    const share = await app.prisma.secretShare.findFirst({ where: { secretId: s.id, userId, expiresAt: { gt: new Date() } }, select: { id: true } });
+    return share ? 'share' : null;
+  }
+
+  // every super admin except the person who did it (the change or the view already happened; the alert never blocks it)
+  async function notifySuperAdmins(request: FastifyRequest, type: 'SECRET_EMERGENCY', title: string, message: string, resourceId: string | null) {
+    try {
+      const admins = await app.prisma.profile.findMany({ where: { role: 'SUPER_ADMIN', status: 'ACTIVE', id: { not: request.userId! } }, select: { id: true } });
+      if (admins.length) await app.prisma.notification.createMany({ data: admins.map((a) => ({ userId: a.id, type, resourceType: 'secret', resourceId, title, message })) });
+    } catch (e) { app.log.warn({ err: e }, 'could not alert the super admins'); }
   }
   const atLeast = (have: Level | null, need: Level) => !!have && RANK[have] >= RANK[need];
 
@@ -131,13 +175,13 @@ export async function vaultRoutes(app: FastifyInstance) {
   app.get('/folders', { preHandler: pre }, async (request, reply) => {
     const userId = request.userId!;
     const [folders, grants] = await Promise.all([
-      app.prisma.secretFolder.findMany({ where: { deletedAt: null }, orderBy: { name: 'asc' }, include: { _count: { select: { secrets: { where: { deletedAt: null } } } } } }),
+      app.prisma.secretFolder.findMany({ where: { deletedAt: null, OR: [{ scope: 'SHARED' }, { scope: 'PRIVATE', ownerId: userId }] }, orderBy: { name: 'asc' }, include: { _count: { select: { secrets: { where: { deletedAt: null } } } } } }),
       app.prisma.secretGrant.findMany({ where: { userId, OR: [{ expiresAt: null }, { expiresAt: { gt: new Date() } }] } }),
     ]);
     const mine = new Map(grants.map((g) => [g.folderId, g]));
     return reply.send({
       success: true,
-      data: folders.map((f) => ({ id: f.id, name: f.name, description: f.description, secretCount: f._count.secrets, myLevel: mine.get(f.id)?.level ?? null, myAccessExpiresAt: mine.get(f.id)?.expiresAt ?? null })),
+      data: folders.map((f) => ({ id: f.id, name: f.name, description: f.description, scope: f.scope, projectId: f.projectId, secretCount: f._count.secrets, myLevel: mine.get(f.id)?.level ?? null, myAccessExpiresAt: mine.get(f.id)?.expiresAt ?? null })),
     });
   });
 
@@ -154,7 +198,7 @@ export async function vaultRoutes(app: FastifyInstance) {
 
   app.patch('/folders/:id', { preHandler: pre, schema: { body: FolderPatch } }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    if (!atLeast(await levelOn(request.userId!, id), 'MANAGE')) return err(reply, 403, 'FORBIDDEN', 'You need Manage access to this folder');
+    if (!(await canManage(request, id))) return err(reply, 403, 'FORBIDDEN', 'You need Manage access to this folder');
     const b = request.body as z.infer<typeof FolderPatch>;
     const f = await app.prisma.secretFolder.update({ where: { id }, data: { ...(b.name ? { name: b.name } : {}), ...(b.description !== undefined ? { description: b.description || null } : {}) } }).catch(() => null);
     if (!f) return err(reply, 409, 'EXISTS', 'Could not save: the name may already be used');
@@ -165,7 +209,7 @@ export async function vaultRoutes(app: FastifyInstance) {
   // A folder can only be removed when it holds no secrets
   app.delete('/folders/:id', { preHandler: pre }, async (request, reply) => {
     const { id } = request.params as { id: string };
-    if (!atLeast(await levelOn(request.userId!, id), 'MANAGE')) return err(reply, 403, 'FORBIDDEN', 'You need Manage access to this folder');
+    if (!(await canManage(request, id))) return err(reply, 403, 'FORBIDDEN', 'You need Manage access to this folder');
     if (await app.prisma.secret.count({ where: { folderId: id, deletedAt: null } })) return err(reply, 409, 'NOT_EMPTY', 'Remove the secrets in this folder first');
     await app.prisma.secretFolder.update({ where: { id }, data: { deletedAt: new Date() } });
     await log(request, 'DELETE', 'secret_folder', id, {});
@@ -176,7 +220,7 @@ export async function vaultRoutes(app: FastifyInstance) {
   app.get('/folders/:id/secrets', { preHandler: pre }, async (request, reply) => {
     const { id } = request.params as { id: string };
     const folder = await app.prisma.secretFolder.findFirst({ where: { id, deletedAt: null } });
-    if (!folder) return err(reply, 404, 'NOT_FOUND', 'Folder not found');
+    if (!folder || !(await canSeeFolder(request, folder))) return err(reply, 404, 'NOT_FOUND', 'Folder not found');
     const myLevel = await levelOn(request.userId!, id);
     const rows = await app.prisma.secret.findMany({
       where: { folderId: id, deletedAt: null }, orderBy: { name: 'asc' },
@@ -191,7 +235,9 @@ export async function vaultRoutes(app: FastifyInstance) {
       const v = latest.find((x) => x.secretId === r.id);
       return { ...r, fileSize: v?.fileSize ?? null, createdBy: nameOf(createdById), changedBy: nameOf(v?.createdById ?? null), changedAt: v?.createdAt ?? r.updatedAt };
     });
-    return reply.send({ success: true, data: { folder: { id: folder.id, name: folder.name, description: folder.description }, myLevel, secrets: withInfo } });
+    const mine = folder.scope === 'PRIVATE' && folder.ownerId === request.userId;
+    const emergency = folder.scope === 'PRIVATE' && !mine && request.user!.role === 'SUPER_ADMIN' && (await ownerHasLeft(folder.ownerId));
+    return reply.send({ success: true, data: { folder: { id: folder.id, name: folder.name, description: folder.description, scope: folder.scope, mine, emergency }, myLevel, secrets: withInfo } });
   });
 
   app.post('/folders/:id/secrets', { preHandler: pre, schema: { body: SecretCreate } }, async (request, reply) => {
@@ -279,9 +325,10 @@ export async function vaultRoutes(app: FastifyInstance) {
     const s = await app.prisma.secret.findFirst({ where: { id, deletedAt: null }, include: { folder: { select: { name: true } } } });
     if (!s) { err(reply, 404, 'NOT_FOUND', 'Secret not found'); return null; }
     const detail = { name: s.name, folder: s.folder.name };
-    if (!atLeast(await levelOn(userId, s.folderId), 'VIEW')) {
+    const via = await openVia(request, s);
+    if (!via) {
       await log(request, action, 'secret', id, detail, false, 'No access');
-      err(reply, 403, 'FORBIDDEN', 'You do not have access to this secret. Request access first.');
+      err(reply, 403, 'FORBIDDEN', 'You do not have access to this secret.');
       return null;
     }
     if (recentFails(userId).length >= 5) {
@@ -303,7 +350,7 @@ export async function vaultRoutes(app: FastifyInstance) {
       return null;
     }
     fails.delete(userId);
-    return { s, detail };
+    return { s, detail, via };
   }
 
   app.post('/secrets/:id/reveal', { preHandler: pre, schema: { body: StepUp }, config: { rateLimit: { max: 30, timeWindow: '1 minute' } } }, async (request, reply) => {
@@ -316,7 +363,9 @@ export async function vaultRoutes(app: FastifyInstance) {
     let payload;
     try { payload = openSecret(row, id, row.version); }
     catch { return err(reply, 500, 'DECRYPT_FAILED', 'The value could not be decrypted. Is VAULT_MASTER_KEY the same key it was saved with?'); }
-    await log(request, 'VIEW', 'secret', id, { ...g.detail, version: row.version });
+    const emergency = g.via === 'emergency';
+    await log(request, emergency ? 'EMERGENCY_VIEW' : 'VIEW', 'secret', id, { ...g.detail, version: row.version, via: g.via });
+    if (emergency) await notifySuperAdmins(request, 'SECRET_EMERGENCY', "Emergency view of a departed person's private secret", `${request.user!.fullName} opened "${g.s.name}" from the private vault of someone who has left. It is in the audit log.`, id);
     reply.header('Cache-Control', 'no-store');
     return reply.send({ success: true, data: { ...payload, version: row.version } });
   });
@@ -537,6 +586,108 @@ export async function vaultRoutes(app: FastifyInstance) {
     }
     await log(request, 'UPDATE', 'secret_backup', null, { restored, skipped: skipped.length });
     return reply.send({ success: true, data: { restored, skipped } });
+  });
+
+  // ---------- private vault, project folders, search, sharing, copy, emergency ----------
+  // your own private vault (created on first use). Nobody else can see it, not even an admin.
+  app.get('/private', { preHandler: pre }, async (request, reply) => {
+    const me = request.userId!;
+    let f = await app.prisma.secretFolder.findFirst({ where: { scope: 'PRIVATE', ownerId: me, deletedAt: null } });
+    if (!f) f = await app.prisma.secretFolder.create({ data: { name: 'My private secrets', scope: 'PRIVATE', ownerId: me, createdById: me } });
+    return reply.send({ success: true, data: { id: f.id, name: f.name } });
+  });
+
+  // a project's own "Secrets" folder (created on first use). The shared vault is open to everyone signed in.
+  app.get('/project/:projectId', { preHandler: pre }, async (request, reply) => {
+    const { projectId } = request.params as { projectId: string };
+    const project = await app.prisma.project.findUnique({ where: { id: projectId }, select: { id: true, name: true } });
+    if (!project) return err(reply, 404, 'NOT_FOUND', 'Project not found');
+    let f = await app.prisma.secretFolder.findFirst({ where: { projectId } });
+    if (!f) {
+      f = await app.prisma.secretFolder.create({ data: { name: project.name, projectId, scope: 'SHARED', createdById: request.userId } })
+        .catch(() => app.prisma.secretFolder.findFirst({ where: { projectId } }));
+    }
+    if (!f) return err(reply, 500, 'FAILED', 'The project folder could not be opened');
+    return reply.send({ success: true, data: { id: f.id, name: f.name } });
+  });
+  // search the projects by part of the name (two or three letters are enough); the shared vault is open to everyone
+  app.get('/projects', { preHandler: pre }, async (request, reply) => {
+    const q = String((request.query as { q?: string }).q ?? '').trim().slice(0, 60);
+    const projects = await app.prisma.project.findMany({
+      where: q ? { name: { contains: q, mode: 'insensitive' } } : {},
+      select: { id: true, name: true }, orderBy: { name: 'asc' }, take: 30,
+    });
+    const folders = await app.prisma.secretFolder.findMany({ where: { projectId: { in: projects.map((p) => p.id) } }, select: { id: true, projectId: true } });
+    const folderOf = new Map(folders.map((f) => [f.projectId, f.id]));
+    return reply.send({ success: true, data: projects.map((p) => ({ id: p.id, name: p.name, folderId: folderOf.get(p.id) ?? null })) });
+  });
+
+  // what others have shared with you, and until when
+  app.get('/shared-with-me', { preHandler: pre }, async (request, reply) => {
+    const rows = await app.prisma.secretShare.findMany({
+      where: { userId: request.userId!, expiresAt: { gt: new Date() } },
+      include: { secret: { select: { id: true, name: true, type: true, deletedAt: true, folder: { select: { ownerId: true } } } } },
+      orderBy: { expiresAt: 'asc' },
+    });
+    const ownerIds = [...new Set(rows.map((r) => r.secret.folder.ownerId).filter(Boolean) as string[])];
+    const owners = new Map((await app.prisma.profile.findMany({ where: { id: { in: ownerIds } }, select: { id: true, fullName: true } })).map((p) => [p.id, p.fullName]));
+    return reply.send({ success: true, data: rows.filter((r) => !r.secret.deletedAt).map((r) => ({
+      secretId: r.secret.id, name: r.secret.name, type: r.secret.type, owner: owners.get(r.secret.folder.ownerId ?? '') ?? '', expiresAt: r.expiresAt,
+    })) });
+  });
+
+  // share one of your private secrets with a person, for a number of hours (read only, it ends by itself)
+  const ShareSchema = z.object({ userId: z.string().uuid(), hours: z.number().int().min(1).max(720) });
+  app.post('/secrets/:id/share', { preHandler: pre, schema: { body: ShareSchema } }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const b = request.body as z.infer<typeof ShareSchema>;
+    const s = await app.prisma.secret.findFirst({ where: { id, deletedAt: null }, include: { folder: { select: { scope: true, ownerId: true } } } });
+    if (!s) return err(reply, 404, 'NOT_FOUND', 'Secret not found');
+    if (s.folder.scope !== 'PRIVATE' || s.folder.ownerId !== request.userId) return err(reply, 403, 'FORBIDDEN', 'Only the owner can share one of their private secrets. The shared vault is already open to everyone.');
+    if (b.userId === request.userId) return err(reply, 400, 'SELF', 'You already have this secret');
+    const target = await app.prisma.profile.findFirst({ where: { id: b.userId, status: 'ACTIVE' }, select: { id: true, fullName: true } });
+    if (!target) return err(reply, 404, 'NOT_FOUND', 'User not found');
+    const until = new Date(Date.now() + b.hours * 3600_000);
+    await app.prisma.secretShare.upsert({
+      where: { secretId_userId: { secretId: id, userId: b.userId } },
+      create: { secretId: id, userId: b.userId, expiresAt: until, grantedById: request.userId! },
+      update: { expiresAt: until, grantedById: request.userId! },
+    });
+    const when = new Intl.DateTimeFormat('en-IN', { timeZone: 'Asia/Kolkata', dateStyle: 'medium', timeStyle: 'short' }).format(until);
+    await app.prisma.notification.create({ data: { userId: b.userId, type: 'SECRET_SHARED', resourceType: 'secret', resourceId: id, title: `${request.user!.fullName} shared a secret with you`, message: `"${s.name}" is open to you until ${when} IST.` } });
+    await log(request, 'SHARE', 'secret', id, { name: s.name, with: target.fullName, until: until.toISOString(), hours: b.hours });
+    return reply.send({ success: true, data: { until } });
+  });
+
+  app.delete('/secrets/:id/share/:userId', { preHandler: pre }, async (request, reply) => {
+    const { id, userId } = request.params as { id: string; userId: string };
+    const s = await app.prisma.secret.findFirst({ where: { id }, include: { folder: { select: { scope: true, ownerId: true } } } });
+    if (!s || s.folder.ownerId !== request.userId || s.folder.scope !== 'PRIVATE') return err(reply, 403, 'FORBIDDEN', 'Only the owner can take a share back');
+    await app.prisma.secretShare.deleteMany({ where: { secretId: id, userId } });
+    await log(request, 'UNASSIGN', 'secret', id, { name: s.name, userId });
+    return reply.send({ success: true, data: null });
+  });
+
+  // a secret was copied to the clipboard: the copy is written down, with who and which secret
+  app.post('/secrets/:id/copied', { preHandler: pre }, async (request, reply) => {
+    const { id } = request.params as { id: string };
+    const s = await app.prisma.secret.findFirst({ where: { id, deletedAt: null }, select: { id: true, name: true, folderId: true } });
+    if (!s) return err(reply, 404, 'NOT_FOUND', 'Secret not found');
+    const via = await openVia(request, s);
+    if (!via) return err(reply, 403, 'FORBIDDEN', 'You do not have access to this secret.');
+    await log(request, 'COPY', 'secret', id, { name: s.name, via });
+    return reply.send({ success: true, data: null });
+  });
+
+  // the private vaults of people who have left, for a super admin (emergency access, each one logged)
+  app.get('/emergency', { preHandler: [...pre, app.requireRole(['SUPER_ADMIN'])] }, async (request, reply) => {
+    const gone = await app.prisma.profile.findMany({ where: { status: { not: 'ACTIVE' } }, select: { id: true, fullName: true, email: true, status: true } });
+    const folders = gone.length ? await app.prisma.secretFolder.findMany({ where: { scope: 'PRIVATE', ownerId: { in: gone.map((g) => g.id) }, deletedAt: null }, include: { _count: { select: { secrets: { where: { deletedAt: null } } } } } }) : [];
+    await log(request, 'VIEW', 'secret_folder', null, { emergencyList: folders.length });
+    return reply.send({ success: true, data: folders.map((f) => {
+      const o = gone.find((g) => g.id === f.ownerId);
+      return { id: f.id, owner: o?.fullName ?? '', email: o?.email ?? '', ownerStatus: o?.status ?? '', secretCount: f._count.secrets };
+    }) });
   });
 
   // ---------- who has access ----------
