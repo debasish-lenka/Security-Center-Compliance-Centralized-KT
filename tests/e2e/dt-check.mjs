@@ -34,7 +34,9 @@ const text = () => p.evaluate(() => document.body.innerText);
 const go = async (u, ms = 2500) => { await p.goto(WEB + u, { waitUntil: 'load' }); await wait(ms); };
 
 await go(`/documents?projectId=${pid}`);
-await p.evaluate(() => [...document.querySelectorAll('tbody button, tbody a, tbody p')].find((e) => /dt\.png/.test(e.textContent))?.click()); await wait(2000);
+await p.evaluate(() => [...document.querySelectorAll('tbody button, tbody a, tbody p')].find((e) => /dt\.png/.test(e.textContent))?.click());
+// the activity arrives from the server a moment later: wait for it (up to 10 s) instead of a fixed pause
+for (let i = 0; i < 20 && !/ccess/.test(await text()); i++) await wait(500);
 let t = await text();
 const idx = t.indexOf('ccess');
 ok('Document dialog opened with an access activity list', /ccess/.test(t), t.slice(idx - 5, idx + 30).replace(/\n/g, ' '));

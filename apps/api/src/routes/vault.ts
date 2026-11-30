@@ -1,6 +1,5 @@
 import type { FastifyInstance, FastifyRequest } from 'fastify';
 import { randomUUID } from 'crypto';
-import { chmod, readFile } from 'fs/promises';
 import { join } from 'path';
 import { env } from '../utils/env.js';
 import { z } from 'zod';
@@ -9,8 +8,6 @@ import { createAuditLogger } from '../services/audit-logger.js';
 import { decryptSecret } from '../services/crypto.js';
 import { verifyTotp } from '../services/mfa.js';
 import { getStorageService } from '../services/storage.js';
-import { VIRUS_SCAN_ENABLED, scanUpload } from '../services/virus-scan.js';
-import { MAX_UPLOAD_BYTES, MAX_UPLOAD_MB } from '../services/upload-policy.js';
 import { openSecret, openSecretFile, sealSecret, vaultEnabled } from '../services/vault-crypto.js';
 import { blobHash, keepBackup, readBackups, sameVersion, vaultBackupReport, blobProblem } from '../services/vault-backup.js';
 
@@ -54,15 +51,6 @@ const GrantSchema = z.object({
 });
 const RequestSchema = z.object({ reason: Reason, hours: z.number().int().min(1).max(168) });
 const DecideSchema = z.object({ approve: z.boolean(), hours: z.number().int().min(1).max(720).optional(), note: z.string().trim().max(300).optional() });
-const FileQuery = z.object({
-  filename: z.string().trim().min(1).max(255),
-  name: z.string().trim().min(1).max(150).optional(),
-  description: z.string().trim().max(500).optional(),
-  expiresAt: z.string().regex(/^\d{4}-\d{2}-\d{2}$/).optional(),
-  reason: z.string().trim().max(300).optional(),
-});
-const ReplaceQuery = FileQuery.extend({ reason: Reason });
-const cleanName = (n: string) => n.split(/[\\/]/).pop()!.replace(/[\u0000-\u001f]/g, '').slice(0, 200) || 'file';
 const StepUp = z.object({ password: z.string().max(200).optional(), code: z.string().max(20).optional() });
 
 // failed re-checks per person: 5 in 10 minutes locks the reveal for the rest of the window
@@ -97,8 +85,6 @@ export async function vaultRoutes(app: FastifyInstance) {
       });
     } catch (e) { app.log.warn({ err: e }, 'could not send the secret-change alert'); }
   }
-  // files arrive as the raw request body (not multipart); the secret's details travel in the query string
-  app.addContentTypeParser('*', { parseAs: 'buffer', bodyLimit: MAX_UPLOAD_BYTES }, (_req, body, done) => done(null, body));
 
   const err = (reply: any, code: number, c: string, message: string) => reply.code(code).send({ success: false, error: { code: c, message } });
   const log = (r: FastifyRequest, action: any, type: string, id: string | null, details: Record<string, unknown>, ok = true, msg?: string) =>
@@ -237,7 +223,7 @@ export async function vaultRoutes(app: FastifyInstance) {
     });
     const mine = folder.scope === 'PRIVATE' && folder.ownerId === request.userId;
     const emergency = folder.scope === 'PRIVATE' && !mine && request.user!.role === 'SUPER_ADMIN' && (await ownerHasLeft(folder.ownerId));
-    return reply.send({ success: true, data: { folder: { id: folder.id, name: folder.name, description: folder.description, scope: folder.scope, mine, emergency }, myLevel, secrets: withInfo } });
+    return reply.send({ success: true, data: { folder: { id: folder.id, name: folder.name, description: folder.description, scope: folder.scope, projectId: folder.projectId, mine, emergency }, myLevel, secrets: withInfo } });
   });
 
   app.post('/folders/:id/secrets', { preHandler: pre, schema: { body: SecretCreate } }, async (request, reply) => {
@@ -368,82 +354,6 @@ export async function vaultRoutes(app: FastifyInstance) {
     if (emergency) await notifySuperAdmins(request, 'SECRET_EMERGENCY', "Emergency view of a departed person's private secret", `${request.user!.fullName} opened "${g.s.name}" from the private vault of someone who has left. It is in the audit log.`, id);
     reply.header('Cache-Control', 'no-store');
     return reply.send({ success: true, data: { ...payload, version: row.version } });
-  });
-
-  // ---------- file secrets (upload) ----------
-  // same checks as any upload: size, then ClamAV; if the scanner cannot answer the file is refused, never let through unscanned
-  async function acceptFile(request: FastifyRequest, reply: any): Promise<Buffer | null> {
-    const body = request.body;
-    if (!Buffer.isBuffer(body) || body.length === 0) { err(reply, 400, 'EMPTY', 'The file is empty or could not be read'); return null; }
-    if (body.length > MAX_UPLOAD_BYTES) { err(reply, 413, 'TOO_LARGE', `The file is larger than ${MAX_UPLOAD_MB} MB`); return null; }
-    if (VIRUS_SCAN_ENABLED) {
-      const scan = await scanUpload(body);
-      if (scan.status === 'infected') {
-        await log(request, 'UPLOAD', 'secret', null, { virus: scan.signature, size: body.length }, false, `Virus found: ${scan.signature}`);
-        err(reply, 422, 'VIRUS_FOUND', `A virus was found in this file (${scan.signature}), so it was not saved. Tell your security team.`);
-        return null;
-      }
-      if (scan.status === 'unavailable') { err(reply, 503, 'SCANNER_UNAVAILABLE', 'The file could not be checked for viruses right now, so it was not saved. Try again in a minute.'); return null; }
-    }
-    return body;
-  }
-
-  // writes the encrypted file, returns the version row to insert; the caller removes the file again if that insert fails
-  async function sealFile(secretId: string, version: number, filename: string, bytes: Buffer, userId: string, reason: string) {
-    const key = `_vault/${secretId}/${version}.bin`;
-    const sealed = sealSecret({ value: '', file: { name: filename } }, secretId, version, bytes);
-    await storage.upload(key, sealed.fileBlob!);
-    // Readable by the host's backup job (it runs outside the container as another user). Safe: the file is AES-256-GCM
-    // ciphertext and the key is never stored beside it. Access is still controlled by the vault's own routes.
-    await chmod(join(env.STORAGE_DIR, key), 0o644).catch(() => {});
-    return { key, row: { secretId, version, valueEnc: sealed.valueEnc, dekEnc: sealed.dekEnc, keyId: sealed.keyId, filePath: key, fileSize: bytes.length, reason, createdById: userId, blobSha256: blobHash(sealed.fileBlob!) } };
-  }
-
-  app.put('/folders/:id/secrets/file', { preHandler: pre, schema: { querystring: FileQuery } }, async (request, reply) => {
-    const { id } = request.params as { id: string };
-    if (!atLeast(await levelOn(request.userId!, id), 'EDIT')) return err(reply, 403, 'FORBIDDEN', 'You need Edit access to this folder');
-    if (!(await app.prisma.secretFolder.findFirst({ where: { id, deletedAt: null } }))) return err(reply, 404, 'NOT_FOUND', 'Folder not found');
-    const q = request.query as z.infer<typeof FileQuery>;
-    const bytes = await acceptFile(request, reply);
-    if (!bytes) return;
-    const filename = cleanName(q.filename);
-    const secretId = randomUUID();
-    const f = await sealFile(secretId, 1, filename, bytes, request.userId!, 'Uploaded');
-    let saved;
-    try {
-      [, saved] = await app.prisma.$transaction([
-        app.prisma.secret.create({ data: { id: secretId, folderId: id, name: q.name || filename, type: 'FILE', description: q.description || null, expiresAt: q.expiresAt ? new Date(q.expiresAt) : null, createdById: request.userId } }),
-        app.prisma.secretVersion.create({ data: f.row }),
-      ]);
-    } catch (e) { await storage.delete(f.key).catch(() => {}); throw e; }
-    await keepBackup(saved!);
-    await log(request, 'UPLOAD', 'secret', secretId, { name: q.name || filename, folderId: id, size: bytes.length });
-    return reply.code(201).send({ success: true, data: { id: secretId, name: q.name || filename } });
-  });
-
-  // a new file for an existing file secret: a new version, the old file stays
-  app.put('/secrets/:id/file', { preHandler: pre, schema: { querystring: ReplaceQuery } }, async (request, reply) => {
-    const { id } = request.params as { id: string };
-    const s = await app.prisma.secret.findFirst({ where: { id, deletedAt: null } });
-    if (!s) return err(reply, 404, 'NOT_FOUND', 'Secret not found');
-    if (s.type !== 'FILE') return err(reply, 400, 'NOT_FILE', 'This secret is not a file');
-    if (!atLeast(await levelOn(request.userId!, s.folderId), 'EDIT')) return err(reply, 403, 'FORBIDDEN', 'You need Edit access to this folder');
-    const q = request.query as z.infer<typeof ReplaceQuery>;
-    const bytes = await acceptFile(request, reply);
-    if (!bytes) return;
-    const version = s.currentVersion + 1;
-    const f = await sealFile(id, version, cleanName(q.filename), bytes, request.userId!, q.reason);
-    let saved;
-    try {
-      [saved] = await app.prisma.$transaction([
-        app.prisma.secretVersion.create({ data: f.row }),
-        app.prisma.secret.update({ where: { id }, data: { currentVersion: version } }),
-      ]);
-    } catch (e) { await storage.delete(f.key).catch(() => {}); throw e; }
-    await keepBackup(saved!);
-    await notifyChange(request, id, s.name, s.folderId, `replaced the file (now version ${version}) of`, q.reason);
-    await log(request, 'UPLOAD', 'secret', id, { name: s.name, reason: q.reason, newVersion: version, size: bytes.length });
-    return reply.send({ success: true, data: { id, version } });
   });
 
   // ---------- asking for access ----------

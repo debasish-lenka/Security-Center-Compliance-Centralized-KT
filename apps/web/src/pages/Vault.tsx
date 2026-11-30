@@ -1,6 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query';
-import { ArrowLeft, Clock, Copy, Eye, EyeOff, FileUp, FolderLock, History, Loader2, Share2, LockKeyhole, Pencil, Plus, ShieldAlert, Trash2, Users } from 'lucide-react';
+import { ArrowLeft, Clock, Copy, Eye, EyeOff, FolderLock, History, Loader2, Share2, LockKeyhole, Pencil, Plus, ShieldAlert, Trash2, Users } from 'lucide-react';
 import { Button } from '@/components/ui/button';
 import { Badge } from '@/components/ui/badge';
 import { Input } from '@/components/ui/input';
@@ -8,7 +8,7 @@ import { Label } from '@/components/ui/label';
 import { Textarea } from '@/components/ui/textarea';
 import { Card, CardContent, CardHeader, CardTitle } from '@/components/ui/card';
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog';
-import { uploadPolicyApi, usersApi } from '@/lib/api';
+import { usersApi } from '@/lib/api';
 import { vaultApi, type BackupReport, type AccessRequest, type WaitingRequest, type VaultFolder, type VaultGrant, type VaultLevel, type VaultSecret, type Revealed, type SecretType } from '@/lib/vaultApi';
 import { toast } from '@/hooks/use-toast';
 import { formatDateTimeIST } from '@/lib/utils';
@@ -255,66 +255,6 @@ function HistoryDialog({ secret, onClose }: { secret: VaultSecret; onClose: () =
   );
 }
 
-// ---------- upload a file (e.g. a zip of shared credentials), or put a newer file in place of it ----------
-function FileDialog({ folderId, secret, onClose }: { folderId: string; secret: VaultSecret | null; onClose: () => void }) {
-  const qc = useQueryClient();
-  const replacing = !!secret;
-  const { data: policy } = useQuery({ queryKey: ['upload-policy'], staleTime: 60 * 60_000, queryFn: async () => (await uploadPolicyApi.get()).data.data as { maxMb: number } });
-  const [file, setFile] = useState<File | null>(null);
-  const [f, setF] = useState({ name: secret?.name ?? '', description: secret?.description ?? '', expiresAt: secret?.expiresAt?.slice(0, 10) ?? '', reason: '' });
-  const set = (k: keyof typeof f, v: string) => setF((p) => ({ ...p, [k]: v }));
-  const maxMb = policy?.maxMb ?? 50;
-
-  const save = useMutation({
-    mutationFn: async () => {
-      if (!replacing) return vaultApi.uploadFile(folderId, file!, { name: f.name.trim() || undefined, description: f.description.trim() || undefined, expiresAt: f.expiresAt || undefined });
-      const reason = f.reason.trim();
-      if (metaChanged) await vaultApi.updateSecret(secret!.id, { name: f.name.trim(), description: f.description.trim() || null, expiresAt: f.expiresAt || null, reason });
-      if (file) await vaultApi.replaceFile(secret!.id, file, reason);
-    },
-    onSuccess: () => { qc.invalidateQueries({ queryKey: ['vault-secrets', folderId] }); qc.invalidateQueries({ queryKey: ['vault-folders'] }); toast({ title: replacing ? 'Saved' : 'File stored, encrypted' }); onClose(); },
-    onError: (e) => toast({ title: 'Could not save', description: errMsg(e), variant: 'destructive' }),
-  });
-  const metaChanged = replacing && (f.name.trim() !== secret!.name || (f.description.trim() || null) !== secret!.description || (f.expiresAt || null) !== (secret!.expiresAt?.slice(0, 10) ?? null));
-  const ok = replacing ? !!f.name.trim() && f.reason.trim().length >= 5 && (!!file || metaChanged) : !!file;
-
-  return (
-    <Dialog open onOpenChange={(o) => { if (!o && !save.isPending) onClose(); }}>
-      <DialogContent className="max-w-lg">
-        <DialogHeader>
-          <DialogTitle>{replacing ? `Change "${secret!.name}"` : 'Upload a file'}</DialogTitle>
-          <DialogDescription>{replacing ? 'Choose a file only if you want to replace it. The old file is kept as an older version. You must say why: super admins are told what you changed and your reason.' : `For a zip, key file or certificate. It is scanned, then encrypted before it is stored. Up to ${maxMb} MB.`}</DialogDescription>
-        </DialogHeader>
-        <form className="space-y-3" onSubmit={(e) => { e.preventDefault(); if (ok) save.mutate(); }}>
-          <div>
-            <Label htmlFor="f-file">{replacing ? 'New file (optional)' : 'File *'}</Label>
-            <input
-              id="f-file" type="file" disabled={save.isPending}
-              className="block w-full rounded-md border border-dbi-border bg-dbi-elevated p-2 text-sm file:mr-3 file:rounded file:border-0 file:bg-cyan-500 file:px-3 file:py-1 file:text-sm file:text-background"
-              onChange={(e) => {
-                const picked = e.target.files?.[0] ?? null;
-                if (picked && picked.size > maxMb * 1024 * 1024) { toast({ title: 'The file is too large', description: `The limit is ${maxMb} MB.`, variant: 'destructive' }); e.target.value = ''; setFile(null); return; }
-                setFile(picked);
-              }}
-            />
-            {file && <p className="mt-1 text-xs text-dbi-textSecondary">{file.name} · {size(file.size)}</p>}
-          </div>
-          <div><Label htmlFor="f-name">Name</Label><Input id="f-name" value={f.name} onChange={(e) => set('name', e.target.value)} placeholder={file?.name ?? 'Defaults to the file name'} /></div>
-          <div><Label htmlFor="f-desc">What it is for</Label><Input id="f-desc" value={f.description} onChange={(e) => set('description', e.target.value)} placeholder="Everyone can read this line. Never write a secret here." /></div>
-          <div className="grid gap-3 sm:grid-cols-2">
-            <div><Label htmlFor="f-exp">Change before (optional)</Label><Input id="f-exp" type="date" value={f.expiresAt} onChange={(e) => set('expiresAt', e.target.value)} /></div>
-          </div>
-          {replacing && <div><Label htmlFor="f-reason">Why are you changing this? *</Label><Input id="f-reason" value={f.reason} onChange={(e) => set('reason', e.target.value)} placeholder="e.g. new camera passwords after the reset" /><p className="mt-1 text-xs text-dbi-textSecondary">At least 5 characters. Super admins see this reason.</p></div>}
-          <DialogFooter>
-            <Button type="button" variant="ghost" onClick={onClose} disabled={save.isPending}>Cancel</Button>
-            <Button type="submit" disabled={!ok || save.isPending}>{save.isPending && <Loader2 className="mr-2 h-4 w-4 animate-spin" />}{replacing ? 'Save' : 'Upload'}</Button>
-          </DialogFooter>
-        </form>
-      </DialogContent>
-    </Dialog>
-  );
-}
-
 // ---------- removing a secret needs a reason, which super admins are shown ----------
 function ReasonDialog({ secret, busy, onConfirm, onClose }: { secret: VaultSecret; busy: boolean; onConfirm: (reason: string) => void; onClose: () => void }) {
   const [reason, setReason] = useState('');
@@ -497,7 +437,6 @@ function FolderView({ folderId, stepUp, onBack }: { folderId: string; stepUp: 'c
   const { data, isLoading, isError } = useQuery({ queryKey: ['vault-secrets', folderId], queryFn: () => vaultApi.secrets(folderId) });
   const [reveal, setReveal] = useState<VaultSecret | null>(null);
   const [removing, setRemoving] = useState<VaultSecret | null>(null);
-  const [file, setFile] = useState<VaultSecret | 'new' | null>(null);
   const [edit, setEdit] = useState<VaultSecret | 'new' | null>(null);
   const [history, setHistory] = useState<VaultSecret | null>(null);
   const [access, setAccess] = useState(false);
@@ -528,12 +467,11 @@ function FolderView({ folderId, stepUp, onBack }: { folderId: string; stepUp: 'c
     <div className="space-y-4">
       <div className="flex flex-wrap items-center gap-3">
         <Button variant="ghost" size="sm" onClick={onBack}><ArrowLeft className="mr-1 h-4 w-4" />All folders</Button>
-        <h2 className="text-xl font-semibold">{data.folder.name}</h2>
+        <h2 className="text-xl font-semibold">{data.folder.projectId ? `${data.folder.name}/Secrets` : data.folder.name}</h2>
         <LevelBadge level={lvl} />
         <div className="ml-auto flex flex-wrap gap-2">
-          {(can('MANAGE') || isAdmin) && <Button variant="outline" onClick={() => setAccess(true)}><Users className="mr-2 h-4 w-4" />Access</Button>}
+          {(can('MANAGE') || isAdmin) && data.folder.scope !== 'PRIVATE' && <Button variant="outline" onClick={() => setAccess(true)}><Users className="mr-2 h-4 w-4" />Access</Button>}
           {can('EDIT') && <Button onClick={() => setEdit('new')}><Plus className="mr-2 h-4 w-4" />Add secret</Button>}
-          {can('EDIT') && <Button variant="outline" onClick={() => setFile('new')}><FileUp className="mr-2 h-4 w-4" />Upload file</Button>}
           {can('MANAGE') && data.secrets.length === 0 && <Button variant="outline" onClick={() => { if (window.confirm('Delete this empty folder?')) delFolder.mutate(); }}><Trash2 className="mr-2 h-4 w-4" />Delete folder</Button>}
         </div>
       </div>
@@ -561,10 +499,10 @@ function FolderView({ folderId, stepUp, onBack }: { folderId: string; stepUp: 'c
                     </div>
                     <div className="flex gap-1">
                       {s.type === 'FILE'
-                        ? <Badge variant="secondary" title="Files cannot be downloaded from the Secret Manager">No download</Badge>
+                        ? <Badge variant="secondary" title="File secrets from before: they cannot be opened. Only a manager can remove them.">Old file</Badge>
                         : can('VIEW') && <Button size="sm" onClick={() => setReveal(s)}><Eye className="mr-1 h-4 w-4" />Show</Button>}
                       {data.folder.mine && s.type !== 'FILE' && <Button size="icon" variant="ghost" onClick={() => setShare(s)} aria-label="Share"><Share2 className="h-4 w-4" /></Button>}
-                      {can('EDIT') && <Button size="icon" variant="ghost" onClick={() => (s.type === 'FILE' ? setFile(s) : setEdit(s))} aria-label="Change"><Pencil className="h-4 w-4" /></Button>}
+                      {can('EDIT') && s.type !== 'FILE' && <Button size="icon" variant="ghost" onClick={() => setEdit(s)} aria-label="Change"><Pencil className="h-4 w-4" /></Button>}
                       {can('EDIT') && <Button size="icon" variant="ghost" onClick={() => setHistory(s)} aria-label="Versions"><History className="h-4 w-4" /></Button>}
                       {can('MANAGE') && <Button size="icon" variant="ghost" onClick={() => setRemoving(s)} aria-label="Remove"><Trash2 className="h-4 w-4" /></Button>}
                     </div>
@@ -577,7 +515,6 @@ function FolderView({ folderId, stepUp, onBack }: { folderId: string; stepUp: 'c
       </Card>
       {removing && <ReasonDialog secret={removing} busy={del.isPending} onConfirm={(reason) => del.mutate({ id: removing.id, reason })} onClose={() => setRemoving(null)} />}
       {reveal && <RevealDialog secret={reveal} stepUp={stepUp} onClose={() => setReveal(null)} />}
-      {file && <FileDialog folderId={folderId} secret={file === 'new' ? null : file} onClose={() => setFile(null)} />}
       {edit && <SecretDialog folderId={folderId} secret={edit === 'new' ? null : edit} onClose={() => setEdit(null)} />}
       {history && <HistoryDialog secret={history} onClose={() => setHistory(null)} />}
       {access && <AccessDialog folder={data.folder} onClose={() => setAccess(false)} />}
